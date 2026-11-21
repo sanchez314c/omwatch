@@ -1,0 +1,53 @@
+{
+  "metric.cpu": "CPU",
+  "metric.memory": "Memory",
+  "metric.gpu": "GPU",
+  "metric.disk": "Disk",
+  "metric.net": "Network",
+  "metric.temp": "Temperatures",
+
+  "tooltip.cpu": "CPU usage — click for details",
+  "tooltip.memory": "Memory usage — click for details",
+  "tooltip.gpu": "GPU utilization — click for details",
+  "tooltip.disk": "Disk I/O — click for details",
+  "tooltip.net": "Network I/O — click for details",
+  "tooltip.temp": "Hardware temperatures — click for details",
+
+  "panel.history": {
+    "one": "last %1 sample",
+    "other": "last %1 samples"
+  },
+  "panel.coreCount": {
+    "one": "%1 core",
+    "other": "%1 cores"
+  },
+  "panel.gpuCount": {
+    "one": "%1 GPU",
+    "other": "%1 GPUs"
+  },
+  "panel.sensorCount": {
+    "one": "%1 sensor",
+    "other": "%1 sensors"
+  },
+  "panel.noData": "No samples yet — reading this metric now.",
+  "panel.used": "Used",
+  "panel.total": "Total",
+  "panel.available": "Available",
+  "panel.cached": "Cached (incl. buffers)",
+  "panel.swap": "Swap",
+  "panel.util": "Util",
+  "panel.vram": "VRAM",
+  "panel.temperature": "Temperature",
+  "panel.power": "Power",
+  "panel.readTotal": "Read (all devices)",
+  "panel.writeTotal": "Write (all devices)",
+  "panel.devices": "Devices",
+  "panel.download": "Download",
+  "panel.upload": "Upload",
+  "panel.interfaces": "Interfaces",
+
+  "missing.procUnavailable": "This metric reads /proc, which could not be read on this machine.",
+  "missing.noSensors": "lm_sensors is not installed or reported no chips. Install lm_sensors and run sensors-detect.",
+  "missing.noGpuSources": "No GPU data source: nvidia-smi is missing and no GPU exposed itself under /sys/class/drm.",
+  "missing.gpuProbeFailed": "A GPU data source exists but could not be read (driver asleep, or nvidia-smi failed)."
+}

@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "heathen.omwatch",
+  "name": "omwatch",
+  "version": "0.1.0",
+  "author": "Jason Paul Michaels",
+  "license": "MIT",
+  "description": "System vitals for the Omarchy bar: CPU, memory, GPU, disk, network, and temperatures, one metric per widget",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "omwatch",
+    "description": "One system metric per widget: CPU, memory, GPU, disk, network, or temperatures, with a detail panel and history graph",
+    "category": "System",
+    "allowMultiple": true,
+    "defaultSection": "right",
+    "defaults": {
+      "metric": "cpu",
+      "interval": 2
+    },
+    "schema": [
+      {
+        "key": "metric",
+        "type": "enum",
+        "label": "Metric",
+        "options": [
+          "cpu",
+          "memory",
+          "gpu",
+          "disk",
+          "net",
+          "temp"
+        ],
+        "defaultValue": "cpu",
+        "description": "What this widget instance shows."
+      },
+      {
+        "key": "interval",
+        "type": "integer",
+        "label": "Interval (seconds)",
+        "min": 1,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 2,
+        "description": "How often to sample. Every instance of a metric shares one sampler, which runs at the fastest interval any of them asks for."
+      }
+    ]
+  }
+}

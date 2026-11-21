@@ -1,0 +1,7 @@
+singleton OmwatchSamplers 1.0 Samplers.qml
+CpuSampler 1.0 CpuSampler.qml
+MemorySampler 1.0 MemorySampler.qml
+GpuSampler 1.0 GpuSampler.qml
+DiskSampler 1.0 DiskSampler.qml
+NetSampler 1.0 NetSampler.qml
+TempSampler 1.0 TempSampler.qml
