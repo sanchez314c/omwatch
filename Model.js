@@ -463,6 +463,7 @@ function parseAmdReads(plan, raw) {
 // A chip from `sensors -j` grouped into one of uBTEMP's display types.
 function chipType(chip) {
   var name = String(chip || "").toLowerCase()
+  if (/^it87|^it86|^nct|^w83|^f718|^sch5/.test(name)) return "board"
   if (/coretemp|k10temp|zenpower|cpu_thermal|k8temp/.test(name)) return "cpu"
   if (/amdgpu|radeon|nouveau|gpu/.test(name)) return "gpu"
   if (/nvme/.test(name)) return "nvme"
@@ -472,7 +473,7 @@ function chipType(chip) {
 
 // "raid" sits between gpu and nvme: the Areca controller group lands right
 // after the GPU chips, where the box it guards sits in the heat path.
-var CHIP_TYPE_ORDER = ["cpu", "gpu", "raid", "nvme", "disk", "other"]
+var CHIP_TYPE_ORDER = ["cpu", "gpu", "raid", "board", "nvme", "disk", "other"]
 
 // Shared ordering for parseSensorsJson and mergeGroups: by display type,
 // then by chip id within a type.
@@ -495,12 +496,36 @@ function hwmonName(chip) {
 // lookup, exact id, raw id as fallback — unknown chips stay themselves.
 var CHIP_NAMES = {
   "coretemp-isa-0000": "CPU (coretemp)",
-  "amdgpu-pci-6500": "RX 580 (amdgpu)"
+  "amdgpu-pci-6500": "RX 580 (amdgpu)",
+  "nvme-pci-0100": "SSD (Crucial P3, AI-VM-NVME)",
+  "nvme-pci-0800": "SSD (Samsung 970 EVO, OS)"
 }
+
+// Prefix rules for chip families whose id carries a board-specific suffix
+// (the ITE Super I/O driver names its chip `it8686_<board>-isa-<addr>`).
+var CHIP_NAME_PREFIXES = [
+  [/^it8686/, "Motherboard (ITE IT8686E)"],
+  [/^it879[25]/, "Motherboard EC (ITE IT8792E)"],
+  [/^it87/, "Motherboard (ITE Super I/O)"],
+  [/^nct/, "Motherboard (Nuvoton Super I/O)"]
+]
 
 function displayName(chip) {
   var id = String(chip === null || chip === undefined ? "" : chip)
-  return CHIP_NAMES[id] || id
+  if (CHIP_NAMES[id]) return CHIP_NAMES[id]
+  for (var i = 0; i < CHIP_NAME_PREFIXES.length; i++) {
+    if (CHIP_NAME_PREFIXES[i][0].test(id)) return CHIP_NAME_PREFIXES[i][1]
+  }
+  return id
+}
+
+// `temp3` on a motherboard chip is the board's 3rd thermistor; the bare
+// label is an index, not a name.
+function displayLabel(label) {
+  var m = String(label === null || label === undefined ? "" : label).match(/^[Tt]emp(?:erature)?\s*(\d+)$/)
+  if (m) return "Sensor " + m[1]
+  var f = String(label === null || label === undefined ? "" : label).match(/^[Ff]an\s*(\d+)$/)
+  return f ? "Fan " + f[1] : label
 }
 
 // `sensors -j` output → chips with their temperature features, grouped and
@@ -924,6 +949,7 @@ if (typeof module !== "undefined") {
     parseSensorsJson: parseSensorsJson,
     hwmonName: hwmonName,
     displayName: displayName,
+    displayLabel: displayLabel,
     parseNvidiaTemp: parseNvidiaTemp,
     parseArecaHw: parseArecaHw,
     mergeGroups: mergeGroups,

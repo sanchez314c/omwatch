@@ -649,7 +649,10 @@ Panel {
     property real sentPercent: -1
 
     readonly property bool helperReady: root.fanctlInstalled && !failed
-    readonly property bool controllable: helperReady
+    // A pwm channel whose tach reads 0 has nothing spinning on it: no
+    // slider, so an empty header cannot be set by accident.
+    readonly property bool empty: fan.rpm === 0
+    readonly property bool controllable: helperReady && !empty
       && fan.controllable === true && !!fan.hwmon && !!fan.pwmName
     readonly property bool manual: controllable && fan.pwmEnable === 1
     readonly property real livePercent: (fan.pwm === null || fan.pwm === undefined)
@@ -662,7 +665,7 @@ Panel {
     spacing: Style.space(4)
 
     Text {
-      visible: !fanRow.controllable
+      visible: !fanRow.controllable && !fanRow.empty
       textFormat: Text.PlainText
       text: strings.t("panel.fanControlUnavailable")
       color: root.mutedColor
@@ -1079,7 +1082,7 @@ Panel {
               // Structure comes from the frozen list; the reading itself
               // resolves fresh from the current sweep.
               readonly property var entry: root.tempEntryFor(chipGroup.chip, modelData.label) || modelData
-              label: modelData.label
+              label: Model.displayLabel(modelData.label)
               value: Model.formatTemp(entry.temp, root.fmt)
               valueColor: root.levelColor(Model.tempLevel(entry.temp))
             }
@@ -1092,7 +1095,7 @@ Panel {
               id: fanInfoRow
               required property var modelData
               readonly property var fan: root.tempFanFor(chipGroup.chip, modelData.label) || modelData
-              label: modelData.label
+              label: Model.displayLabel(modelData.label)
               value: root.fanValueText(fan)
             }
           }
