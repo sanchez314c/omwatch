@@ -46,7 +46,7 @@ Disk and network rates never escalate — a fast disk is not a warning.
 | gpu      | NVIDIA: `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits` — every GPU, not just the first. AMD and other sysfs-exposing cards: `/sys/class/drm/card*/device` (`gpu_busy_percent`, `mem_info_vram_used/total`) plus the card's hwmon (`temp1_input`, `power1_average`). |
 | disk     | `/proc/diskstats` (512-byte sectors, counter deltas)                                                |
 | net      | `/proc/net/dev` (counter deltas), bridge members via `/sys/class/net/*/master`                       |
-| temp     | `sensors -j` (lm_sensors)                                                                           |
+| temp     | `sensors -j` (lm_sensors: chips, temps, fan RPM and pwm duty) + `nvidia-smi --query-gpu=name,temperature.gpu,fan.speed` (NVIDIA cards) + `sudo -n arcctl` `hw info` (Areca RAID controller, every 10 sweeps). Fan control for pwm fans goes through `~/.local/bin/omwatch-fanctl`. |
 
 Device filtering, ported from uBDISK/uBNET:
 

@@ -2,15 +2,25 @@ import QtQuick
 import Quickshell.Io
 import "../Model.js" as Model
 
-// Temperatures from `sensors -j` (lm_sensors' JSON output): chips with their
-// temperature features, grouped and ordered the way uBTEMP grouped them.
-// The brief's data logic port from uBTEMP is the grouping/threshold/range
-// filtering (see Model.parseSensorsJson); reading hwmon directly is not
-// needed when lm_sensors already aggregates it.
+// Temperatures from three sources, merged into one reading per sweep:
 //
-// Like nvidia-smi, `sensors` runs under `timeout` so a hanging sensor bus
-// can't stall the tick, and exit 126/127 ("not installed") disables it for a
-// long retry cycle instead of respawning it every two seconds.
+//   lm_sensors — `sensors -j` chips (the original source, every tick)
+//   NVIDIA     — `nvidia-smi --query-gpu=name,temperature.gpu,fan.speed`
+//                (the driver's GPUs; every tick)
+//   Areca      — `arcctl` "hw info" over sudo (the RAID controller's
+//                hardware monitor; every 10 sweeps, it is a slow CLI)
+//
+// Every command runs under `timeout` so a hanging sensor bus or driver
+// can't stall the tick. A source that stops producing readable output keeps
+// its last good group on screen for three failures, then drops out of the
+// merge; the lm_sensors source additionally keeps uBTEMP's available/reason/
+// retry behavior for the panel's "no sensors" explanation.
+//
+// Like `sensors`, nvidia-smi's 126/127 exit codes mean "not installed" —
+// but unlike lm_sensors, these sources only affect their own group, so a
+// missing one is absorbed by the failure counter rather than disabling the
+// whole metric. arcctl is judged by its output alone: its CLI exits nonzero
+// (255) on success, so the exit code says nothing.
 Item {
   id: root
 
@@ -18,7 +28,7 @@ Item {
   property int intervalMs: 2000
   readonly property bool active: requests > 0
 
-  // { groups: [{chip, adapter, type, entries: [{label, temp, max, crit}]}] }
+  // { groups: [merged] } — same shape as before, more groups in it.
   property var reading: null
   property bool available: false
   property string reason: ""
@@ -27,12 +37,26 @@ Item {
   property int retryIn: 0
   property int failures: 0
 
+  // Last good group per source, plus the consecutive-failure counts that
+  // decide when a group drops out of the merge.
+  property var sensorsGroups: null
+  property var nvidiaGroup: null
+  property var arecaGroup: null
+  property int nvidiaFailures: 0
+  property int arecaFailures: 0
+
+  property int sweeps: 0
+  property real lastHistoryAt: 0
+
   onActiveChanged: if (active) activate(); else deactivate()
   onIntervalMsChanged: if (tick.running) tick.restart()
 
   function activate() {
+    sweeps = 0
     retryIn = 0
     failures = 0
+    nvidiaFailures = 0
+    arecaFailures = 0
     sample()
   }
 
@@ -40,6 +64,9 @@ Item {
     history = []
     available = false
     reason = ""
+    sensorsGroups = null
+    nvidiaGroup = null
+    arecaGroup = null
   }
 
   function forceSample() {
@@ -51,10 +78,41 @@ Item {
       retryIn--
       return
     }
-    if (!sensorsProc.running) sensorsProc.running = true
+    sweeps++
+    if (!sensorsProc.running) {
+      sensorsStarted = false
+      sensorsProc.running = true
+    }
+    if (!nvidiaProc.running) {
+      nvidiaStarted = false
+      nvidiaParsed = false
+      nvidiaProc.running = true
+    }
+    if (sweeps % 10 === 1 && !arcctlProc.running) {
+      arcStarted = false
+      arcParsed = false
+      arcctlProc.running = true
+    }
   }
 
-  property bool sensorsStarted: false
+  // The merged reading is republished whenever any source lands — within a
+  // sweep that is one coherent composition of all three. History pushes are
+  // throttled to one per sweep window so three sources don't add three
+  // points for one interval.
+  function publish() {
+    var merged = Model.mergeGroups(sensorsGroups, nvidiaGroup, arecaGroup)
+    reading = { groups: merged }
+
+    var now = Date.now()
+    if (lastHistoryAt > 0 && now - lastHistoryAt < intervalMs / 3) return
+    var hottest = Model.maxTemp(merged)
+    if (hottest === null) return
+    lastHistoryAt = now
+    var next = history.slice(0)
+    next.push(hottest)
+    if (next.length > Model.HISTORY) next = next.slice(next.length - Model.HISTORY)
+    history = next
+  }
 
   function ingest(raw) {
     var groups = Model.parseSensorsJson(raw)
@@ -62,18 +120,12 @@ Item {
       failures = 0
       available = true
       reason = ""
-      reading = { groups: groups }
-      var hottest = Model.maxTemp(groups)
-      if (hottest !== null) {
-        var next = history.slice(0)
-        next.push(hottest)
-        if (next.length > Model.HISTORY) next = next.slice(next.length - Model.HISTORY)
-        history = next
-      }
+      sensorsGroups = groups
+      publish()
     } else {
-      // Unparseable or sensorless output: keep the last good reading on
+      // Unparseable or sensorless output: keep the last good groups on
       // screen, but count the failure so a permanently absent `sensors`
-      // eventually stops being probed.
+      // eventually stops being probed and its group drops from the merge.
       failures++
       if (failures === 1 && !available) {
         available = false
@@ -83,9 +135,17 @@ Item {
         available = false
         reason = "noSensors"
         retryIn = 300 // sweeps, not seconds: ~10 min at 2s
+        sensorsGroups = null
       }
+      publish()
     }
   }
+
+  property bool sensorsStarted: false
+  property bool nvidiaStarted: false
+  property bool nvidiaParsed: false
+  property bool arcStarted: false
+  property bool arcParsed: false
 
   Timer {
     id: tick
@@ -108,7 +168,65 @@ Item {
         root.available = false
         root.reason = "noSensors"
         root.retryIn = 300
+        root.sensorsGroups = null
+        root.publish()
       }
+    }
+  }
+
+  Process {
+    id: nvidiaProc
+    command: ["timeout", "5", "nvidia-smi", "--query-gpu", "name,temperature.gpu,fan.speed",
+      "--format=csv,noheader,nounits"]
+    onStarted: root.nvidiaStarted = true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.nvidiaStarted) return
+        var group = Model.parseNvidiaTemp(text)
+        root.nvidiaParsed = group !== null
+        if (group !== null) {
+          root.nvidiaFailures = 0
+          root.nvidiaGroup = group
+          root.publish()
+        }
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      // Counted here, once per run, whether nvidia-smi exited nonzero or
+      // handed back output the parser could not read.
+      if (!root.nvidiaStarted || root.nvidiaParsed) return
+      root.nvidiaFailures++
+      if (root.nvidiaFailures >= 3) root.nvidiaGroup = null
+      root.publish()
+    }
+  }
+
+  Process {
+    id: arcctlProc
+    // A root-owned wrapper feeds "hw info" to the interactive CLI and
+    // prints once; no stdin handling here. arcctl exits nonzero even on
+    // success, so the parser, not the exit code, decides.
+    command: ["/home/user/.local/bin/omwatch-areca-hw"]
+    onStarted: root.arcStarted = true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.arcStarted) return
+        var group = Model.parseArecaHw(text)
+        root.arcParsed = group !== null
+        if (group !== null) {
+          root.arecaFailures = 0
+          root.arecaGroup = group
+          root.publish()
+        }
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (!root.arcStarted || root.arcParsed) return
+      root.arecaFailures++
+      if (root.arecaFailures >= 3) root.arecaGroup = null
+      root.publish()
     }
   }
 }

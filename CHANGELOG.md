@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 — 2026-12-12
+
+Full temperature and fan coverage, with fan control.
+
+- Temperatures merge three sources into one reading: `sensors -j` chips,
+  NVIDIA GPUs (`nvidia-smi` name/temperature/fan-speed, every tick), and the
+  Areca ARC-1882 RAID controller (`arcctl` "hw info" over `sudo -n`, every
+  10 sweeps). Groups order cpu → gpu → raid → nvme → disk → other, chips get
+  friendly display names where the raw id reads like an address, and the
+  headline temperature is the hottest reading across all of them.
+- Fans appear under their chip: RPM, pwm duty as a percent (0-255 →
+  0-100%), and the driver mode read back from `pwmN_enable`. A fan is
+  controllable when its chip pairs `pwmN` with `pwmN_enable`.
+- Fan control for controllable fans through the root helper
+  `~/.local/bin/omwatch-fanctl` (argv arrays under `timeout`, never shell
+  strings): a 0-100% duty slider that applies on release with a hard 20%
+  floor (never below 51 raw), an Auto button returning control to the
+  driver, live RPM/pwm readback, and one forced fresh sample after each
+  write so the mode and duty come from the sensors, not from the plugin.
+  Missing helper or a failed run shows "Fan control unavailable".
+- A failing source keeps its last good group for three consecutive
+  failures, then drops from the merge; `sensors` otherwise keeps its
+  existing available/reason/retry behavior.
+
 ## 0.1.0 — 2026-11-20
 
 Initial release.

@@ -154,8 +154,10 @@ const DRM_FIND = [
 ].join("\n") + "\n"
 
 // Trimmed from a real `sensors -j`: cpu chip, two nvme chips (one reporting
-// the famous 65261.85 max), an amdgpu chip with fan/power readings, and a
-// chip with no temperature features at all (dropped entirely).
+// the famous 65261.85 max), an amdgpu chip with fan/power/pwm readings, and
+// a chip with no temperature features at all (dropped entirely). The
+// amdgpu's fan1/pwm1 shapes are the live box's: fan RPM under `fan1`, the
+// raw duty and driver mode under the separate `pwm1` feature.
 const SENSORS_JSON = JSON.stringify({
   "coretemp-isa-0000": {
     "Adapter": "ISA adapter",
@@ -171,15 +173,65 @@ const SENSORS_JSON = JSON.stringify({
   "amdgpu-pci-6500": {
     "Adapter": "PCI adapter",
     "vddgfx": { "in0_input": 0.95 },
-    "fan1": { "fan1_min": 0.0, "fan1_max": 3200.0 },
+    "fan1": { "fan1_input": 818.0, "fan1_min": 0.0, "fan1_max": 3200.0, "fan1_target": 1300.0 },
     "edge": { "temp1_input": 57.0, "temp1_crit": 94.0, "temp1_crit_hyst": -273.15 },
-    "PPT": { "power1_input": 34.105, "power1_cap": 155.0 }
+    "PPT": { "power1_input": 34.105, "power1_cap": 155.0 },
+    "pwm1": { "pwm1": 110.0, "pwm1_enable": 2.0, "pwm1_mode": 0.0 }
   },
   "somefan-isa-0000": {
     "Adapter": "ISA adapter",
     "fan1": { "fan1_input": 1200 }
   }
 })
+
+// A chip whose fan reads 0 RPM: a real, spinning-down-to-zero reading that
+// must survive into the fans array.
+const SENSORS_JSON_ZERO_FAN = JSON.stringify({
+  "somefan-isa-0400": {
+    "Adapter": "ISA adapter",
+    "fan1": { "fan1_input": 0 },
+    "tz": { "temp1_input": 45.0 }
+  }
+})
+
+// `nvidia-smi --query-gpu=name,temperature.gpu,fan.speed
+// --format=csv,noheader,nounits` on the live box.
+const NVIDIA_TEMP_SMI = "NVIDIA GeForce RTX 3090, 33.44, 30\n"
+const NVIDIA_TEMP_SMI_NO_FAN = "NVIDIA GeForce RTX 3090, 41.0, [N/A]\n"
+
+// Real arcctl "hw info" output: temps, the controller fan at 0 RPM, voltage
+// lines, and the banner/status noise around them. The fan line may be
+// missing entirely (ARECA_HW_NO_FAN) and the parser must not invent one.
+const ARECA_HW = [
+  "Copyright (c) 2004-2018 Areca, Inc. All Rights Reserved.",
+  " S  #   Name       Type             Interface",
+  "==================================================",
+  "[*] 1   ARC-1882   Raid Controller  PCI",
+  "==================================================",
+  "CLI> The Hardware Monitor Information",
+  "=====================================================",
+  "[Controller H/W Monitor]",
+  "  CPU Temperature                  : 76 C",
+  "  Controller Temp.                 : 49 C",
+  "  CPU Fan                          : 0 RPM",
+  "  12V                              : 12.099 V",
+  "  5V                               : 5.080 V",
+  "  3.3V                             : 3.296 V",
+  "  IO Voltage +1.8V                 : 1.840 V",
+  "  DDR3       +1.5V                 : 1.536 V",
+  "  CPU VCore  +1.0V                 : 1.040 V",
+  "  Analog     +1.0V                 : 1.040 V",
+  "  DDR3      +0.75V                 : 0.768 V",
+  "  Battery Status                   : Not Installed",
+  "=====================================================",
+  "GuiErrMsg<0x00>: Success.",
+  ""
+].join("\n")
+
+const ARECA_HW_NO_FAN = ARECA_HW
+  .split("\n")
+  .filter(line => line.indexOf("CPU Fan") === -1)
+  .join("\n")
 
 // ---------------------------------------------------------------- metrics
 
@@ -495,6 +547,132 @@ test("max temp finds the hottest reading anywhere", () => {
   assert.equal(M.maxTemp(groups), 58.85)
   assert.equal(M.maxTemp([]), null)
   assert.equal(M.maxTemp(null), null)
+})
+
+// ------------------------------------------------------- fans and merging
+
+test("sensors fans extract with their pwm paired by number", () => {
+  const groups = M.parseSensorsJson(SENSORS_JSON)
+  const amdgpu = groups.find(g => g.chip === "amdgpu-pci-6500")
+  assert.equal(amdgpu.fans.length, 1)
+  assert.deepEqual(amdgpu.fans[0], {
+    label: "fan1",
+    rpm: 818,
+    pwm: 110,
+    pwmEnable: 2,
+    controllable: true,
+    hwmon: "amdgpu",
+    pwmName: "pwm1"
+  })
+  // Chips without fans get an empty array; the fan-only chip stays dropped.
+  assert.deepEqual(groups.find(g => g.chip === "coretemp-isa-0000").fans, [])
+  assert.equal(groups.find(g => g.chip === "somefan-isa-0000"), undefined)
+})
+
+test("a fan reading 0 rpm is kept, and pwm-less fans are display-only", () => {
+  const groups = M.parseSensorsJson(SENSORS_JSON_ZERO_FAN)
+  assert.equal(groups.length, 1)
+  const [fan] = groups[0].fans
+  assert.equal(fan.rpm, 0)
+  assert.equal(fan.pwm, null)
+  assert.equal(fan.pwmEnable, null)
+  assert.equal(fan.controllable, false)
+  assert.equal(fan.hwmon, "somefan")
+  assert.equal(fan.pwmName, null)
+})
+
+test("pwm duty converts to percent, floored requests never go under 20%", () => {
+  assert.equal(M.fanPercent(0), 0)
+  assert.equal(M.fanPercent(255), 100)
+  assert.equal(Math.round(M.fanPercent(110) * 100) / 100, 43.14)
+  assert.equal(M.fanPercent(null), null)
+  // The floor: 20% of 255 = 51 raw, the smallest value the panel sends.
+  assert.equal(M.fanFloor(0), 20)
+  assert.equal(M.fanFloor(19.9), 20)
+  assert.equal(M.fanFloor(20), 20)
+  assert.equal(M.fanFloor(55), 55)
+  assert.equal(M.fanFloor(150), 100)
+  assert.equal(M.fanFloor("bogus"), null)
+  assert.equal(M.fanDuty(0), 51)
+  assert.equal(M.fanDuty(19.9), 51)
+  assert.equal(M.fanDuty(20), 51)
+  assert.equal(M.fanDuty(100), 255)
+  assert.equal(M.fanDuty(null), null)
+})
+
+test("nvidia-smi temp output becomes one gpu group with a percent fan", () => {
+  const group = M.parseNvidiaTemp(NVIDIA_TEMP_SMI)
+  assert.deepEqual(group.chip, "NVIDIA")
+  assert.equal(group.adapter, "NVIDIA")
+  assert.equal(group.type, "gpu")
+  assert.deepEqual(group.entries, [{ label: "GPU", temp: 33.44 }])
+  assert.deepEqual(group.fans, [{ label: "Fan", rpm: null, pwmPercent: 30 }])
+  // "[N/A]" fan speed reads as null percent, not a dropped fan.
+  const noFan = M.parseNvidiaTemp(NVIDIA_TEMP_SMI_NO_FAN)
+  assert.deepEqual(noFan.fans, [{ label: "Fan", rpm: null, pwmPercent: null }])
+  // Garbage, empty, and temp-less output return null (a failed sweep).
+  assert.equal(M.parseNvidiaTemp(""), null)
+  assert.equal(M.parseNvidiaTemp("GPU zap\n"), null)
+  assert.equal(M.parseNvidiaTemp("NVIDIA GeForce RTX 3090, [N/A], 30\n"), null)
+})
+
+test("arcctl hw info parses temps and the 0 rpm controller fan, tolerating missing lines", () => {
+  const group = M.parseArecaHw(ARECA_HW)
+  assert.deepEqual(group, {
+    chip: "Areca ARC-1882",
+    adapter: "RAID controller",
+    type: "raid",
+    entries: [
+      { label: "CPU Temperature", temp: 76 },
+      { label: "Controller Temp.", temp: 49 }
+    ],
+    fans: [{ label: "Controller fan", rpm: 0 }]
+  })
+  // No fan line: still one group, no invented fan.
+  const noFan = M.parseArecaHw(ARECA_HW_NO_FAN)
+  assert.deepEqual(noFan.fans, [])
+  assert.deepEqual(noFan.entries, group.entries)
+  // Nothing readable at all is a failed sweep, not an empty group.
+  assert.equal(M.parseArecaHw(""), null)
+  assert.equal(M.parseArecaHw("GuiErrMsg<0x00>: Success.\n"), null)
+})
+
+test("merged groups order cpu, gpu, raid, nvme and tolerate null sources", () => {
+  const sensors = M.parseSensorsJson(SENSORS_JSON)
+  const nvidia = M.parseNvidiaTemp(NVIDIA_TEMP_SMI)
+  const areca = M.parseArecaHw(ARECA_HW)
+  const merged = M.mergeGroups(sensors, nvidia, areca)
+  assert.deepEqual(merged.map(g => g.chip), [
+    "coretemp-isa-0000",
+    "NVIDIA",            // gpu groups sort by chip id within the type
+    "amdgpu-pci-6500",
+    "Areca ARC-1882",
+    "nvme-pci-0500"
+  ])
+  // Null sources simply sit out; the sensors list itself is not mutated.
+  assert.deepEqual(M.mergeGroups(null, nvidia, null), [nvidia])
+  assert.deepEqual(M.mergeGroups(sensors, null, areca).map(g => g.type),
+    ["cpu", "gpu", "raid", "nvme"])
+  assert.deepEqual(M.mergeGroups(null, null, null), [])
+  assert.deepEqual(M.mergeGroups([], nvidia, areca).map(g => g.type), ["gpu", "raid"])
+})
+
+test("max temp over merged groups includes every source", () => {
+  const sensors = M.parseSensorsJson(SENSORS_JSON)
+  const nvidia = M.parseNvidiaTemp(NVIDIA_TEMP_SMI)
+  const areca = M.parseArecaHw(ARECA_HW)
+  // The controller's 76 C outranks the nvme 58.85 and the nvidia 33.44.
+  assert.equal(M.maxTemp(M.mergeGroups(sensors, nvidia, areca)), 76)
+  assert.equal(M.maxTemp(M.mergeGroups(null, nvidia, null)), 33.44)
+})
+
+test("display names map known chips and fall back to the raw id", () => {
+  assert.equal(M.displayName("coretemp-isa-0000"), "CPU (coretemp)")
+  assert.equal(M.displayName("amdgpu-pci-6500"), "RX 580 (amdgpu)")
+  assert.equal(M.displayName("nvme-pci-0800"), "nvme-pci-0800")
+  assert.equal(M.displayName("acpitz-acpi-0"), "acpitz-acpi-0")
+  assert.equal(M.displayName(""), "")
+  assert.equal(M.displayName(null), "")
 })
 
 // -------------------------------------------------------------- formatting

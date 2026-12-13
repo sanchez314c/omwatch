@@ -45,6 +45,9 @@
   "panel.download": "Download",
   "panel.upload": "Upload",
   "panel.interfaces": "Interfaces",
+  "panel.fanAuto": "Auto",
+  "panel.fanManual": "Manual",
+  "panel.fanControlUnavailable": "Fan control unavailable",
 
   "missing.procUnavailable": "This metric reads /proc, which could not be read on this machine.",
   "missing.noSensors": "lm_sensors is not installed or reported no chips. Install lm_sensors and run sensors-detect.",

@@ -79,7 +79,7 @@ Panel {
     OmwatchSamplers.acquire(metric, intervalSec * 1000)
   }
   Component.onDestruction: OmwatchSamplers.release(heldMetric)
-  onMetricChanged: scheduleReacquire()
+  onMetricChanged: { scheduleReacquire(); refreshTempGroups() }
   onIntervalSecChanged: scheduleReacquire()
 
   // ---------------------------------------------------------------- theming
@@ -97,6 +97,48 @@ Panel {
     return Commons.I18n.formatNumber(value, decimals)
   }
 
+  // ------------------------------------------------------------ fan control
+
+  // The root helper that applies pwm writes. Probed once (FileView): when
+  // it is missing, or a run exits nonzero, controllable fans show
+  // "Fan control unavailable" instead of a slider.
+  readonly property string fanctlPath: "/home/user/.local/bin/omwatch-fanctl"
+  property bool fanctlInstalled: false
+
+  FileView {
+    path: root.fanctlPath
+    printErrors: false
+    onLoaded: root.fanctlInstalled = true
+    onLoadFailed: root.fanctlInstalled = false
+  }
+
+  // One fan row's value: "818 rpm   43%" — RPM when the source reports it,
+  // duty as a percent when a pwm exists (NVIDIA fans are percent only).
+  // RPM 0 is a real reading and is shown as 0.
+  function fanValueText(fan) {
+    if (!fan) return "—"
+    var parts = []
+    if (fan.rpm !== null && fan.rpm !== undefined)
+      parts.push(Commons.I18n.formatNumber(fan.rpm, 0) + " rpm")
+    var percent = fan.pwmPercent !== null && fan.pwmPercent !== undefined
+      ? fan.pwmPercent
+      : (fan.pwm !== null && fan.pwm !== undefined ? Model.fanPercent(fan.pwm) : null)
+    if (percent !== null) parts.push(Model.formatPercent(percent, fmt))
+    return parts.length > 0 ? parts.join("   ") : "—"
+  }
+
+  // The live readback beside the fan slider: RPM plus the pwm the sensors
+  // sees right now.
+  function fanLiveText(fan) {
+    if (!fan) return "—"
+    var parts = []
+    if (fan.rpm !== null && fan.rpm !== undefined)
+      parts.push(Commons.I18n.formatNumber(fan.rpm, 0) + " rpm")
+    if (fan.pwm !== null && fan.pwm !== undefined)
+      parts.push(Model.formatPercent(Model.fanPercent(fan.pwm), fmt))
+    return parts.length > 0 ? parts.join("   ") : "—"
+  }
+
   // ---------------------------------------------------------------- data view
 
   readonly property var reading: sampler.reading
@@ -111,6 +153,54 @@ Panel {
   readonly property var netReading: metric === "net" && reading ? reading : null
   readonly property var tempReading: metric === "temp" && reading ? reading : null
   readonly property bool hasData: sampler.available && reading !== null
+
+  // The temp detail's chip list, frozen by structure: the sampler republishes
+  // fresh objects every sweep, and rebuilding the delegates each time would
+  // kill a fan slider mid-drag. The list identity only changes when the
+  // chip/entry/fan structure does; row VALUES re-resolve per sweep from
+  // tempReading through the lookups below, so they stay live.
+  property var tempGroups: []
+  property string _tempGroupsShape: ""
+  onTempReadingChanged: refreshTempGroups()
+
+  function refreshTempGroups() {
+    var groups = tempReading ? (tempReading.groups || []) : []
+    var shape = ""
+    for (var i = 0; i < groups.length; i++) {
+      shape += groups[i].chip + "|" + (groups[i].entries || []).map(function(e) { return e.label }).join(",")
+      shape += "|" + (groups[i].fans || []).map(function(f) { return f.label }).join(",") + ";"
+    }
+    if (shape === _tempGroupsShape) return
+    _tempGroupsShape = shape
+    tempGroups = groups
+  }
+
+  // Live lookups behind the frozen delegates: the fresh group/entry/fan for
+  // a chip and label, straight from the current reading.
+  function tempGroupFor(chip) {
+    var groups = tempReading ? (tempReading.groups || []) : []
+    for (var i = 0; i < groups.length; i++)
+      if (groups[i].chip === chip) return groups[i]
+    return null
+  }
+
+  function tempEntryFor(chip, label) {
+    var group = tempGroupFor(chip)
+    if (!group) return null
+    var entries = group.entries || []
+    for (var i = 0; i < entries.length; i++)
+      if (entries[i].label === label) return entries[i]
+    return null
+  }
+
+  function tempFanFor(chip, label) {
+    var group = tempGroupFor(chip)
+    if (!group) return null
+    var fans = group.fans || []
+    for (var i = 0; i < fans.length; i++)
+      if (fans[i].label === label) return fans[i]
+    return null
+  }
 
   // The number the bar label and the history graph show (may be null).
   readonly property var primaryValue: Model.primaryValue(metric, reading)
@@ -537,6 +627,149 @@ Panel {
     }
   }
 
+  // One controllable fan: mode readback, an Auto button, and the duty
+  // slider. The slider spans 0-100% but applies Model.fanFloor on release —
+  // requests never drop below the 20% stall floor — and only release
+  // applies: dragging never writes. In manual mode the thumb sits on the
+  // value that was sent while the text beside it shows the pwm the sensors
+  // reads back; a successful write forces one fresh sample so both catch up.
+  component FanControlRow: Column {
+    id: fanRow
+
+    // { chip, fan } from the frozen structure list; the live fan object is
+    // resolved fresh from the current sweep so pwm/mode follow the sensors.
+    required property var modelData
+    readonly property string chip: modelData.chip
+    readonly property var identity: modelData.fan
+    readonly property var fan: root.tempFanFor(chip, identity.label) || identity
+
+    // A fanctl run that exited nonzero: controls give way to the
+    // unavailable note for this fan until the panel is rebuilt.
+    property bool failed: false
+    property real sentPercent: -1
+
+    readonly property bool helperReady: root.fanctlInstalled && !failed
+    readonly property bool controllable: helperReady
+      && fan.controllable === true && !!fan.hwmon && !!fan.pwmName
+    readonly property bool manual: controllable && fan.pwmEnable === 1
+    readonly property real livePercent: (fan.pwm === null || fan.pwm === undefined)
+      ? -1 : Model.fanPercent(fan.pwm)
+    readonly property real thumbPercent: (manual && sentPercent >= 0)
+      ? sentPercent
+      : (livePercent >= 0 ? livePercent : 0)
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(4)
+
+    Text {
+      visible: !fanRow.controllable
+      textFormat: Text.PlainText
+      text: strings.t("panel.fanControlUnavailable")
+      color: root.mutedColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.italic: true
+    }
+
+    Item {
+      visible: fanRow.controllable
+      width: parent.width
+      height: Math.max(autoButton.implicitHeight, modeText.implicitHeight)
+
+      Button {
+        id: autoButton
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        text: strings.t("panel.fanAuto")
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: fanRow.applyAuto()
+      }
+
+      Text {
+        id: modeText
+        anchors.left: autoButton.right
+        anchors.leftMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        // The driver's word, from the fresh pwmN_enable readback — not
+        // what the plugin believes it set.
+        text: strings.t(fanRow.manual ? "panel.fanManual" : "panel.fanAuto")
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    Item {
+      visible: fanRow.controllable
+      width: parent.width
+      height: Style.space(22)
+
+      PanelSlider {
+        id: dutySlider
+        anchors.left: parent.left
+        anchors.right: liveText.left
+        anchors.rightMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        bar: root.bar
+        minimum: 0
+        maximum: 100
+        step: 1
+        integer: true
+        value: fanRow.thumbPercent
+        onReleased: function(v) { fanRow.applyDuty(v) }
+      }
+
+      Text {
+        id: liveText
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: root.fanLiveText(fanRow.fan)
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    Process {
+      id: fanctlProc
+      onExited: function(exitCode, exitStatus) {
+        if (exitCode !== 0) {
+          fanRow.failed = true
+          return
+        }
+        // The write landed: force one fresh sample so the mode and duty
+        // read back from sensors right away.
+        root.refresh()
+      }
+      stdout: StdioCollector {
+        waitForEnd: true
+      }
+    }
+
+    function applyDuty(percent) {
+      var floored = Model.fanFloor(percent)
+      var raw = Model.fanDuty(floored)
+      if (raw === null) return
+      sentPercent = floored
+      runFanctl(["set", fanRow.fan.hwmon, fanRow.fan.pwmName, String(raw)])
+    }
+
+    function applyAuto() {
+      runFanctl(["auto", fanRow.fan.hwmon, fanRow.fan.pwmName])
+    }
+
+    // argv arrays only, `timeout` in front, fixed helper path — the helper
+    // arguments are hwmon/pwm names read from the sensors, never shell text.
+    function runFanctl(args) {
+      if (fanctlProc.running) return
+      fanctlProc.command = ["timeout", "5", root.fanctlPath].concat(args)
+      fanctlProc.running = true
+    }
+  }
+
   // ------------------------------------------------------------- CPU detail
 
   Component {
@@ -824,16 +1057,17 @@ Panel {
       spacing: Style.space(12)
 
       Repeater {
-        model: root.tempReading ? root.tempReading.groups : []
+        model: root.tempGroups
 
         Column {
           id: chipGroup
           required property var modelData
+          readonly property string chip: modelData.chip
           width: parent ? parent.width : 0
           spacing: Style.space(4)
 
           PanelSectionHeader {
-            text: chipGroup.modelData.chip
+            text: Model.displayName(chipGroup.chip)
           }
 
           Repeater {
@@ -842,10 +1076,35 @@ Panel {
             KeyValueRow {
               id: sensorRow
               required property var modelData
-              label: sensorRow.modelData.label
-              value: Model.formatTemp(sensorRow.modelData.temp, root.fmt)
-              valueColor: root.levelColor(Model.tempLevel(sensorRow.modelData.temp))
+              // Structure comes from the frozen list; the reading itself
+              // resolves fresh from the current sweep.
+              readonly property var entry: root.tempEntryFor(chipGroup.chip, modelData.label) || modelData
+              label: modelData.label
+              value: Model.formatTemp(entry.temp, root.fmt)
+              valueColor: root.levelColor(Model.tempLevel(entry.temp))
             }
+          }
+
+          Repeater {
+            model: chipGroup.modelData.fans || []
+
+            KeyValueRow {
+              id: fanInfoRow
+              required property var modelData
+              readonly property var fan: root.tempFanFor(chipGroup.chip, modelData.label) || modelData
+              label: modelData.label
+              value: root.fanValueText(fan)
+            }
+          }
+
+          Repeater {
+            model: (chipGroup.modelData.fans || []).filter(function(fan) {
+              return fan.controllable === true
+            }).map(function(fan) {
+              return { chip: chipGroup.chip, fan: fan }
+            })
+
+            FanControlRow {}
           }
         }
       }

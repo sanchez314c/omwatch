@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "heathen.omwatch",
   "name": "omwatch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Jason Paul Michaels",
   "license": "MIT",
   "description": "System vitals for the Omarchy bar: CPU, memory, GPU, disk, network, and temperatures, one metric per widget",

@@ -470,7 +470,38 @@ function chipType(chip) {
   return "other"
 }
 
-var CHIP_TYPE_ORDER = ["cpu", "gpu", "nvme", "disk", "other"]
+// "raid" sits between gpu and nvme: the Areca controller group lands right
+// after the GPU chips, where the box it guards sits in the heat path.
+var CHIP_TYPE_ORDER = ["cpu", "gpu", "raid", "nvme", "disk", "other"]
+
+// Shared ordering for parseSensorsJson and mergeGroups: by display type,
+// then by chip id within a type.
+function groupComparator(a, b) {
+  var ta = CHIP_TYPE_ORDER.indexOf(a.type)
+  var tb = CHIP_TYPE_ORDER.indexOf(b.type)
+  if (ta !== tb) return ta - tb
+  return a.chip < b.chip ? -1 : a.chip > b.chip ? 1 : 0
+}
+
+// The chip's hwmon `name`, as the fanctl helper addresses it
+// ("amdgpu-pci-6500" → "amdgpu": everything before the first dash).
+function hwmonName(chip) {
+  var id = String(chip === null || chip === undefined ? "" : chip)
+  var dash = id.indexOf("-")
+  return dash === -1 ? id : id.slice(0, dash)
+}
+
+// Friendly names for the chips whose raw ids read like addresses. Small
+// lookup, exact id, raw id as fallback — unknown chips stay themselves.
+var CHIP_NAMES = {
+  "coretemp-isa-0000": "CPU (coretemp)",
+  "amdgpu-pci-6500": "RX 580 (amdgpu)"
+}
+
+function displayName(chip) {
+  var id = String(chip === null || chip === undefined ? "" : chip)
+  return CHIP_NAMES[id] || id
+}
 
 // `sensors -j` output → chips with their temperature features, grouped and
 // ordered the way uBTEMP grouped them (CPU, GPU, NVMe/SSD, HDD, other).
@@ -515,17 +546,163 @@ function parseSensorsJson(raw) {
 
     if (entries.length > 0) {
       entries.sort(function(a, b) { return a.label < b.label ? -1 : a.label > b.label ? 1 : 0 })
-      groups.push({ chip: chip, adapter: adapter, type: chipType(chip), entries: entries })
+      groups.push({ chip: chip, adapter: adapter, type: chipType(chip), entries: entries, fans: collectFans(data[chip], chip) })
     }
   }
 
-  groups.sort(function(a, b) {
-    var ta = CHIP_TYPE_ORDER.indexOf(a.type)
-    var tb = CHIP_TYPE_ORDER.indexOf(b.type)
-    if (ta !== tb) return ta - tb
-    return a.chip < b.chip ? -1 : a.chip > b.chip ? 1 : 0
-  })
+  groups.sort(groupComparator)
   return groups
+}
+
+// Fan features of one parsed chip, paired with the chip's pwm by number:
+// a `fan<N>_input` reading is a fan; a `pwm<N>` reading (raw 0-255) and a
+// `pwm<N>_enable` reading (0/1/2) may sit in any feature of the same chip.
+// A fan is controllable when its pair exists with both pwm readings — only
+// then can the fanctl helper drive it, via the chip's hwmon name.
+function collectFans(chipData, chip) {
+  var fansByNum = {}
+  var pwmsByNum = {}
+
+  for (var feature in chipData) {
+    if (feature === "Adapter" || !chipData.hasOwnProperty(feature)) continue
+    var readings = chipData[feature]
+    if (!readings || typeof readings !== "object") continue
+
+    for (var key in readings) {
+      if (!readings.hasOwnProperty(key)) continue
+
+      var fanMatch = key.match(/^fan(\d+)_input$/)
+      if (fanMatch) {
+        var rpm = optionalNumber(readings[key])
+        if (rpm !== null) {
+          var num = parseInt(fanMatch[1], 10)
+          fansByNum[num] = { label: feature, rpm: rpm }
+        }
+        continue
+      }
+
+      var pwmMatch = key.match(/^pwm(\d+)$/)
+      if (pwmMatch) {
+        var duty = optionalNumber(readings[key])
+        if (duty !== null) {
+          var pwmNum = parseInt(pwmMatch[1], 10)
+          if (!pwmsByNum[pwmNum]) pwmsByNum[pwmNum] = {}
+          pwmsByNum[pwmNum].pwm = duty
+        }
+        continue
+      }
+
+      var enableMatch = key.match(/^pwm(\d+)_enable$/)
+      if (enableMatch) {
+        var mode = optionalNumber(readings[key])
+        if (mode !== null) {
+          var enableNum = parseInt(enableMatch[1], 10)
+          if (!pwmsByNum[enableNum]) pwmsByNum[enableNum] = {}
+          pwmsByNum[enableNum].pwmEnable = mode
+        }
+      }
+    }
+  }
+
+  var fans = []
+  var nums = Object.keys(fansByNum).map(function(n) { return parseInt(n, 10) })
+  nums.sort(function(a, b) { return a - b })
+  for (var i = 0; i < nums.length; i++) {
+    var fan = fansByNum[nums[i]]
+    var pwm = pwmsByNum[nums[i]]
+    var hasPwm = pwm !== undefined && pwm.pwm !== undefined
+    var hasEnable = pwm !== undefined && pwm.pwmEnable !== undefined
+    fans.push({
+      label: fan.label,
+      rpm: fan.rpm,
+      pwm: hasPwm ? pwm.pwm : null,
+      pwmEnable: hasEnable ? pwm.pwmEnable : null,
+      controllable: hasPwm && hasEnable,
+      hwmon: hwmonName(chip),
+      pwmName: hasPwm ? "pwm" + nums[i] : null
+    })
+  }
+  return fans
+}
+
+// nvidia-smi --query-gpu=name,temperature.gpu,fan.speed
+// --format=csv,noheader,nounits
+//   NVIDIA GeForce RTX 3090, 33.44, 30
+//
+// → one temp group for the driver's GPUs: a "GPU" entry per line, a percent
+// fan beside it (NVIDIA fans report no RPM). "[N/A]" readings come back
+// null; lines with no usable temperature are skipped. Garbage or empty
+// output returns null so the sampler counts the sweep as a failure.
+function parseNvidiaTemp(raw) {
+  var entries = []
+  var fans = []
+  var lines = String(raw || "").split("\n")
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\s+|\s+$/g, "")
+    if (line === "") continue
+    var parts = line.split(",")
+    if (parts.length < 3) continue
+
+    var temp = optionalNumber(parts[parts.length - 2])
+    if (temp === null || temp < -50 || temp > 150) continue
+    var percent = optionalNumber(parts[parts.length - 1])
+
+    var gpuLabel = entries.length === 0 ? "GPU" : "GPU " + (entries.length + 1)
+    var fanLabel = fans.length === 0 ? "Fan" : "Fan " + (fans.length + 1)
+    entries.push({ label: gpuLabel, temp: temp })
+    fans.push({ label: fanLabel, rpm: null, pwmPercent: percent })
+  }
+
+  if (entries.length === 0) return null
+  return { chip: "NVIDIA", adapter: "NVIDIA", type: "gpu", entries: entries, fans: fans }
+}
+
+// arcctl "hw info" output → one group for the RAID controller's hardware
+// monitor. Lines read `  CPU Temperature : 76 C`, `  CPU Fan : 0 RPM`,
+// `  12V : 12.099 V`, padded to any width; the controller also prints
+// banners, voltage lines, and status text that carry no reading. Only `C`
+// lines become entries and only a fan-labeled `RPM` line becomes a fan
+// (0 RPM is a real reading and is kept). Missing lines are tolerated;
+// nothing readable at all returns null.
+function parseArecaHw(raw) {
+  var entries = []
+  var fans = []
+  var lines = String(raw || "").split("\n")
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\s+|\s+$/g, "")
+    if (line === "") continue
+    var match = line.match(/^(.+?):\s*(-?[0-9]+(?:\.[0-9]+)?)\s*(C|RPM|V)\s*$/i)
+    if (!match) continue
+
+    var label = match[1].replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
+    var value = optionalNumber(match[2])
+    var unit = match[3].toUpperCase()
+    if (value === null || label === "") continue
+
+    if (unit === "C") {
+      if (value < -50 || value > 150) continue
+      entries.push({ label: label, temp: value })
+    } else if (unit === "RPM" && /fan/i.test(label) && fans.length === 0) {
+      fans.push({ label: "Controller fan", rpm: value })
+    }
+  }
+
+  if (entries.length === 0 && fans.length === 0) return null
+  return { chip: "Areca ARC-1882", adapter: "RAID controller", type: "raid", entries: entries, fans: fans }
+}
+
+// One ordered list out of the three sources: sensors chips first of all,
+// then the NVIDIA and Areca groups. Null (failed or not-yet-read) sources
+// are simply absent; the result sorts by the shared type order — cpu, gpu,
+// raid, nvme, disk, other.
+function mergeGroups(sensorsGroups, nvidiaGroup, arecaGroup) {
+  var merged = Array.isArray(sensorsGroups) ? sensorsGroups.slice() : []
+  if (nvidiaGroup) merged.push(nvidiaGroup)
+  if (arecaGroup) merged.push(arecaGroup)
+  merged.sort(groupComparator)
+  return merged
 }
 
 // The headline temperature: the hottest reading across every chip.
@@ -539,6 +716,35 @@ function maxTemp(groups) {
     }
   }
   return max
+}
+
+// ---------------------------------------------------------------- fan math
+
+// A pwm duty below this percent could stall a hot box, so the panel never
+// sends one: the slider spans 0-100% but requests clamp to the floor first
+// (20% of 255 = 51 raw). The fanctl helper enforces the same floor.
+var FAN_MIN_PERCENT = 20
+
+// Raw pwm (0-255) → duty percent.
+function fanPercent(raw) {
+  var v = optionalNumber(raw)
+  if (v === null) return null
+  return clampPercent(v / 255 * 100)
+}
+
+// Requested duty percent clamped to what may be sent: never below the
+// floor, never above 100. Non-numeric requests have no value to send.
+function fanFloor(percent) {
+  var v = optionalNumber(percent)
+  if (v === null) return null
+  return Math.max(FAN_MIN_PERCENT, Math.min(100, v))
+}
+
+// Requested duty percent → the raw pwm value to send (0-255), floored.
+function fanDuty(percent) {
+  var v = fanFloor(percent)
+  if (v === null) return null
+  return Math.round(v / 100 * 255)
 }
 
 // -------------------------------------------------------------- formatting
@@ -716,7 +922,16 @@ if (typeof module !== "undefined") {
     parseAmdReads: parseAmdReads,
     chipType: chipType,
     parseSensorsJson: parseSensorsJson,
+    hwmonName: hwmonName,
+    displayName: displayName,
+    parseNvidiaTemp: parseNvidiaTemp,
+    parseArecaHw: parseArecaHw,
+    mergeGroups: mergeGroups,
     maxTemp: maxTemp,
+    FAN_MIN_PERCENT: FAN_MIN_PERCENT,
+    fanPercent: fanPercent,
+    fanFloor: fanFloor,
+    fanDuty: fanDuty,
     formatRate: formatRate,
     formatBytes: formatBytes,
     compactRate: compactRate,
