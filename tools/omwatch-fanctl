@@ -1,0 +1,281 @@
+#!/bin/bash
+# omwatch-fanctl: fan duty control for omwatch (bar plugin).
+#   omwatch-fanctl set <hwmon-name> <pwmN> <0-255>   manual duty
+#   omwatch-fanctl auto <hwmon-name> <pwmN>          back to driver control
+#   omwatch-fanctl get <hwmon-name> <pwmN>           prints "enable=<n> pwm=<n>"
+# pwmN_enable: 0 = no control, 1 = manual, 2 = driver auto (amdgpu meaning).
+# Floor: 51/255 (20%) so a bad argument can never stall the fan.
+#
+# Original-duty restore, ONLY for it8686* chips: on IT8686E SmartGuardian,
+# entering automatic mode does NOT rewrite the duty register — the chip
+# keeps whatever duty it held, so a bare `auto` after a 100% manual test
+# left fan3 at 255/2700 RPM. On an it8686* channel the first `set` captures
+# the pre-manual duty (the "original") BEFORE any write and FAILS CLOSED if
+# that duty is unreadable or the state save fails — no manual change is
+# ever taken without a restorable original. Repeated sets — and an
+# intervening enable=0 full-speed state at duty 255 — never overwrite it.
+# State writes are atomic (temp file + rename inside the state dir).
+# `auto` on it8686* requires valid saved state and restores mode 1 →
+# original raw → mode 2, validates the readback, and only then clears the
+# state; any failure keeps the state, best-effort reverts the mode, and
+# exits nonzero so the panel flags the fan. No state, corrupt state, or a
+# seed that does not stick = refusal, never a bare flip.
+# All other chips (amdgpu, IT8792 firmware vectors, anything else): set and
+# auto behave exactly as the original helper did — no state captured, auto
+# is a bare mode flip. If a duty write fails after the switch to manual,
+# the prior mode is restored immediately and the failure is reported.
+#
+# State: $STATE_DIR/<hwmon-name>.<pwmN>.duty (0600, written via rename) and
+# .<pwmN>.lock (flock held for the whole mutation), dir chmod 700 —
+# root-only in production, one file pair per chip/channel, it8686* only.
+# Every value is validated ^[0-9]{1,3}$ on read and write; a saved value
+# >255 is treated as corrupt. Out-of-range set duties are REJECTED
+# (exit 2, nothing written), not clamped; 0-50 still floors to 51.
+#
+# Environment rules (strict):
+#   - Privileged (root): OMWATCH_FANCTL_SYSFS / OMWATCH_FANCTL_STATE are
+#     REFUSED — root never reads or writes a fake tree.
+#   - Unprivileged test mode: BOTH overrides must be set together
+#     (OMWATCH_FANCTL_SYSFS = hwmon parent dir, OMWATCH_FANCTL_STATE =
+#     state dir); with both set the helper runs in place and never
+#     sudo-escalates, which keeps test/fanctl.test.sh hermetic. With
+#     neither set, unprivileged runs self-escalate with `sudo -n` and use
+#     /sys/class/hwmon and /run/omwatch-fanctl as always.
+set -euo pipefail
+
+OVR_SYSFS=${OMWATCH_FANCTL_SYSFS+x}
+OVR_STATE=${OMWATCH_FANCTL_STATE+x}
+
+if [[ $EUID -eq 0 ]]; then
+  if [[ -n $OVR_SYSFS || -n $OVR_STATE ]]; then
+    echo "refusing fake-sysfs/state overrides while privileged" >&2
+    exit 2
+  fi
+  SYSFS_HWMON="/sys/class/hwmon"
+  STATE_DIR="/run/omwatch-fanctl"
+else
+  if [[ -n $OVR_SYSFS && -z $OVR_STATE ]] || [[ -z $OVR_SYSFS && -n $OVR_STATE ]]; then
+    echo "unprivileged test mode requires BOTH OMWATCH_FANCTL_SYSFS and OMWATCH_FANCTL_STATE" >&2
+    exit 2
+  fi
+  if [[ -z $OVR_SYSFS ]]; then
+    exec sudo -n -- "$0" "$@"
+  fi
+  SYSFS_HWMON="$OMWATCH_FANCTL_SYSFS"
+  STATE_DIR="$OMWATCH_FANCTL_STATE"
+fi
+
+umask 077
+
+usage() { echo "usage: omwatch-fanctl {set <hwmon> <pwmN> <0-255>|auto <hwmon> <pwmN>|get <hwmon> <pwmN>}" >&2; exit 2; }
+
+[[ $# -ge 3 ]] || usage
+cmd=$1; name=$2; pwm=$3
+
+[[ $name =~ ^[a-z0-9_]+$ ]] || { echo "bad hwmon name" >&2; exit 2; }
+[[ $pwm =~ ^pwm[0-9]{1,2}$ ]] || { echo "bad pwm name" >&2; exit 2; }
+
+# Seed capture/restore is gated to the IT8686E family; every other chip
+# keeps the original bare-flip behavior.
+seed_chip() { [[ $name == it8686* ]]; }
+
+base=""
+for d in "$SYSFS_HWMON"/hwmon*; do
+  if [[ -r $d/name && $(<"$d/name") == "$name" ]]; then base=$d; break; fi
+done
+[[ -n $base ]] || { echo "hwmon '$name' not found" >&2; exit 1; }
+[[ -e $base/$pwm ]] || { echo "$name has no $pwm" >&2; exit 1; }
+[[ -e $base/${pwm}_enable ]] || { echo "$name $pwm is not controllable" >&2; exit 1; }
+
+# --- validated I/O ----------------------------------------------------------
+
+# Strict numeric read: prints the value, nonzero on read failure or anything
+# that is not a plain decimal integer of at most 3 digits.
+read_num() {
+  local v
+  v=$(<"$1") 2>/dev/null || return 1
+  v=${v%%$'\n'*}                       # tolerate a stray extra line
+  [[ $v =~ ^[0-9]{1,3}$ ]] || return 1
+  printf '%d' "$((10#$v))"
+}
+
+sysfs_write() {                        # sysfs_write <path> <numeric-value>
+  [[ $2 =~ ^[0-9]{1,3}$ ]] || return 1
+  { printf '%s\n' "$2" >"$1"; } 2>/dev/null
+}
+
+state_file() { printf '%s/%s.%s.duty' "$STATE_DIR" "$name" "$pwm"; }
+lock_file()  { printf '%s/%s.%s.lock'  "$STATE_DIR" "$name" "$pwm"; }
+
+ensure_state_dir() {
+  if ! mkdir -p -- "$STATE_DIR"; then
+    echo "cannot create state dir $STATE_DIR" >&2
+    return 1
+  fi
+  chmod 700 -- "$STATE_DIR" 2>/dev/null || true
+  return 0
+}
+
+# Hold the per-channel lock (fd 9) for the rest of the run: every state
+# read-modify-write and the capture happen under it. Only seed chips lock —
+# other chips never touch the state dir.
+lock_channel() {
+  ensure_state_dir || exit 1
+  if ! { exec 9>"$(lock_file)"; } 2>/dev/null; then
+    echo "cannot open lock $(lock_file)" >&2
+    exit 1
+  fi
+  if ! flock -x 9; then
+    echo "cannot lock $(lock_file)" >&2
+    exit 1
+  fi
+}
+
+# Atomic state write: temp file inside the state dir, then rename (atomic
+# on the same filesystem). The caller fails closed if this returns nonzero.
+atomic_save() {                        # atomic_save <numeric-value>
+  local sf tmp
+  sf=$(state_file)
+  tmp="$STATE_DIR/.tmp.$$.$RANDOM"
+  if { printf '%s\n' "$1" >"$tmp" && mv -f -- "$tmp" "$sf"; } 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  return 1
+}
+
+# Best-effort return of the channel to its pre-call mode after a failed
+# write sequence: only unwinding matters (we moved it to mode 1).
+revert_mode() {
+  local want=$1 have
+  have=$(read_num "$base/${pwm}_enable") || have=""
+  if [[ $have == 1 && -n $want && $want != 1 ]]; then
+    sysfs_write "$base/${pwm}_enable" "$want" || \
+      echo "warning: could not revert mode to $want" >&2
+  fi
+  return 0
+}
+
+case $cmd in
+  get)
+    if ! en=$(read_num "$base/${pwm}_enable"); then
+      echo "cannot read $base/${pwm}_enable" >&2
+      exit 1
+    fi
+    if ! pw=$(read_num "$base/$pwm"); then
+      echo "cannot read $base/$pwm" >&2
+      exit 1
+    fi
+    echo "enable=$en pwm=$pw"
+    exit 0
+    ;;
+  set)
+    [[ $# -eq 4 ]] || usage
+    val=$4
+    case $val in
+      ''|*[^0-9]*) usage ;;           # strict numeric: digits only
+    esac
+    if [[ ${#val} -gt 3 ]]; then
+      usage
+    fi
+    if [[ $val =~ ^0[0-9] ]]; then
+      echo "leading zeros not accepted: $val" >&2
+      exit 2
+    fi
+    if (( 10#$val > 255 )); then
+      echo "duty out of range: $val (0-255)" >&2
+      exit 2
+    fi
+    val=$((10#$val))
+    (( val >= 51 )) || val=51          # stall floor (unchanged)
+    # Pre-call mode, needed to unwind a partial manual takeover.
+    if ! prev=$(read_num "$base/${pwm}_enable") || (( prev > 2 )); then
+      echo "cannot read $base/${pwm}_enable; refusing manual change" >&2
+      exit 1
+    fi
+    if seed_chip; then
+      lock_channel
+      # Capture the ORIGINAL pre-manual duty before any write; first
+      # capture wins. Fail closed: an unreadable original or an unsavable
+      # state file means no manual change is taken at all.
+      sf=$(state_file)
+      if [[ ! -e $sf ]]; then
+        if ! orig=$(read_num "$base/$pwm") || (( orig > 255 )); then
+          echo "cannot read original duty on $base/$pwm; refusing manual change" >&2
+          exit 1
+        fi
+        if ! atomic_save "$orig"; then
+          echo "cannot save original duty state; refusing manual change" >&2
+          exit 1
+        fi
+      fi
+    fi
+    if ! sysfs_write "$base/${pwm}_enable" 1; then
+      echo "write $base/${pwm}_enable failed" >&2
+      exit 1
+    fi
+    if ! sysfs_write "$base/$pwm" "$val"; then
+      echo "write $base/$pwm failed; restoring mode $prev" >&2
+      revert_mode "$prev"
+      exit 1
+    fi
+    ;;
+  auto)
+    if seed_chip; then
+      lock_channel
+      sf=$(state_file)
+      if [[ ! -e $sf ]]; then
+        echo "no saved original duty for $name/$pwm; refusing auto (run set first)" >&2
+        exit 1
+      fi
+      if ! orig=$(read_num "$sf") || (( orig > 255 )); then
+        echo "corrupt state file $sf; refusing auto" >&2
+        exit 1
+      fi
+      # Restore: mode 1 → original raw → mode 2, validate, then clear.
+      if ! prev=$(read_num "$base/${pwm}_enable") || (( prev > 2 )); then
+        echo "cannot read $base/${pwm}_enable; refusing auto" >&2
+        exit 1
+      fi
+      if ! sysfs_write "$base/${pwm}_enable" 1; then
+        echo "write $base/${pwm}_enable failed" >&2
+        exit 1
+      fi
+      if ! sysfs_write "$base/$pwm" "$orig"; then
+        echo "write $base/$pwm failed; restoring mode $prev" >&2
+        revert_mode "$prev"
+        exit 1
+      fi
+      seeded=$(read_num "$base/$pwm") || seeded=""
+      if [[ $seeded != "$orig" ]]; then
+        echo "duty seed did not stick (read back '$seeded', want $orig); restoring mode $prev" >&2
+        revert_mode "$prev"
+        exit 1
+      fi
+      if ! sysfs_write "$base/${pwm}_enable" 2; then
+        echo "write $base/${pwm}_enable failed" >&2
+        exit 1
+      fi
+      final=$(read_num "$base/${pwm}_enable") || final=""
+      if [[ $final != 2 ]]; then
+        echo "mode readback is '$final', want 2" >&2
+        exit 1
+      fi
+      rm -f -- "$sf"                   # validated: consume the saved original
+    else
+      # Bare mode flip, as the original helper did (amdgpu recomputes its
+      # curve; IT8792 restores its firmware vectors in the driver).
+      if ! sysfs_write "$base/${pwm}_enable" 2; then
+        echo "write $base/${pwm}_enable failed" >&2
+        exit 1
+      fi
+    fi
+    ;;
+  *)
+    usage
+    ;;
+esac
+
+en=$(read_num "$base/${pwm}_enable") || en="?"
+pw=$(read_num "$base/$pwm") || pw="?"
+echo "enable=$en pwm=$pw"

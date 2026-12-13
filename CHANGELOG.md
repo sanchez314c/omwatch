@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore the original IT8686 fan output before switching back to Auto, including after repeated adjustments and full speed. Leave other controllers on their native Auto paths.
+
 - The GPU widget also shows the two Tesla K80 dies, which report only through
   the legacy 470 userspace and are invisible to `nvidia-smi` and
   `/sys/class/drm`. A new root helper `tools/omwatch-k80` (Master Control
