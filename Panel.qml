@@ -649,10 +649,10 @@ Panel {
     property real sentPercent: -1
 
     readonly property bool helperReady: root.fanctlInstalled && !failed
-    // A pwm channel whose tach reads 0 has nothing spinning on it: no
-    // slider, so an empty header cannot be set by accident.
+    // A pwm channel whose tach reads 0 still gets its slider: a fan with
+    // no speed wire on it cannot be seen spinning, and stays controllable.
     readonly property bool empty: fan.rpm === 0
-    readonly property bool controllable: helperReady && !empty
+    readonly property bool controllable: helperReady
       && fan.controllable === true && !!fan.hwmon && !!fan.pwmName
     readonly property bool manual: controllable && fan.pwmEnable === 1
     readonly property real livePercent: (fan.pwm === null || fan.pwm === undefined)
@@ -665,7 +665,7 @@ Panel {
     spacing: Style.space(4)
 
     Text {
-      visible: !fanRow.controllable && !fanRow.empty
+      visible: !fanRow.controllable
       textFormat: Text.PlainText
       text: strings.t("panel.fanControlUnavailable")
       color: root.mutedColor
@@ -695,9 +695,10 @@ Panel {
         anchors.leftMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
-        // The driver's word, from the fresh pwmN_enable readback — not
-        // what the plugin believes it set.
-        text: strings.t(fanRow.manual ? "panel.fanManual" : "panel.fanAuto")
+        // Which fan this row drives, then the driver's word from the fresh
+        // pwmN_enable readback: a chip with several channels is otherwise
+        // a stack of identical sliders.
+        text: Model.displayLabel(fanRow.identity.label) + "   " + strings.t(fanRow.manual ? "panel.fanManual" : "panel.fanAuto")
         color: root.mutedColor
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
