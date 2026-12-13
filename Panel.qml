@@ -5,7 +5,9 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "TempTabs.js" as TempTabs
 import "samplers"
+import "." as OmwatchLocal
 
 // omwatch's dropdown panel. One instance of this file per bar widget; every
 // instance showing the same metric reads the one shared sampler, so a second
@@ -125,23 +127,9 @@ Panel {
     onLoadFailed: root.fanctlInstalled = false
   }
 
-  // One fan row's value: "818 rpm   43%" — RPM when the source reports it,
-  // duty as a percent when a pwm exists (NVIDIA fans are percent only).
-  // RPM 0 is a real reading and is shown as 0.
-  function fanValueText(fan) {
-    if (!fan) return "—"
-    var parts = []
-    if (fan.rpm !== null && fan.rpm !== undefined)
-      parts.push(Commons.I18n.formatNumber(fan.rpm, 0) + " rpm")
-    var percent = fan.pwmPercent !== null && fan.pwmPercent !== undefined
-      ? fan.pwmPercent
-      : (fan.pwm !== null && fan.pwm !== undefined ? Model.fanPercent(fan.pwm) : null)
-    if (percent !== null) parts.push(Model.formatPercent(percent, fmt))
-    return parts.length > 0 ? parts.join("   ") : "—"
-  }
-
-  // The live readback beside the fan slider: RPM plus the pwm the sensors
-  // sees right now.
+  // One fan row's live readback: RPM plus the pwm the sensors sees right
+  // now. (The old fanValueText preview row is gone — each channel renders
+  // once, in the fan tab, with its controls.)
   function fanLiveText(fan) {
     if (!fan) return "—"
     var parts = []
@@ -212,6 +200,120 @@ Panel {
     var fans = group.fans || []
     for (var i = 0; i < fans.length; i++)
       if (fans[i].label === label) return fans[i]
+    return null
+  }
+
+  // ------------------------------------------------------- temp panel tabs
+
+  // The temp detail is two bounded, scrollable tabs: the device-oriented
+  // temperature list and the fan control list. Other metrics never see
+  // either one.
+  property string tempTab: "temps"
+
+  // Expandable sections (technical sensor rows, unmapped channels) keep
+  // their open state here, keyed by section, so the delegate rebuilds a
+  // shape change causes cannot lose it.
+  property var tempSectionOpen: ({})
+
+  function sectionOpen(key) {
+    return tempSectionOpen[key] === true
+  }
+
+  function toggleSection(key) {
+    var next = {}
+    for (var k in tempSectionOpen) next[k] = tempSectionOpen[k]
+    next[key] = !sectionOpen(key)
+    tempSectionOpen = next
+  }
+
+  // One chip's named readings and raw index-named sensors, natural-sorted
+  // (Core 2 before Core 10, the package sensor pinned first). Structure
+  // only — the live values resolve per sweep through tempEntryFor.
+  function friendlyEntries(group) {
+    var out = []
+    var entries = (group && group.entries) || []
+    for (var i = 0; i < entries.length; i++)
+      if (!TempTabs.isTechnicalLabel(entries[i].label)) out.push(entries[i])
+    return TempTabs.sortEntries(out)
+  }
+
+  function technicalEntries(group) {
+    var out = []
+    var entries = (group && group.entries) || []
+    for (var i = 0; i < entries.length; i++)
+      if (TempTabs.isTechnicalLabel(entries[i].label)) out.push(entries[i])
+    return TempTabs.sortEntries(out)
+  }
+
+  // The fan tab's flat channel list, rebuilt only when the frozen group
+  // structure or the user's names change; row values re-resolve per sweep
+  // through tempFanFor. The NVIDIA group's aggregate percent fan is left
+  // out here and in the temperatures tab: RtxFans.qml is the 3090's only
+  // row.
+  property var fanRows: []
+  property string _fanRowsShape: ""
+
+  onTempGroupsChanged: rebuildFanRows()
+  onFanNamesChanged: rebuildFanRows()
+
+  function rebuildFanRows() {
+    var out = []
+    var shape = ""
+    var groups = tempGroups || []
+    for (var g = 0; g < groups.length; g++) {
+      var chip = groups[g].chip
+      if (chip === "NVIDIA") continue
+      var fans = groups[g].fans || []
+      for (var i = 0; i < fans.length; i++) {
+        var fan = fans[i]
+        var named = fanNames
+          ? fanNames.hasOwnProperty(chip + ":" + fan.label) === true
+          : false
+        out.push({
+          chip: chip,
+          label: fan.label,
+          title: Model.fanTitle(chip, fan.label, fanNames),
+          named: named,
+          controllable: fan.controllable === true,
+          fan: fan
+        })
+        shape += chip + "|" + fan.label + "|" + named + "|" + (fan.controllable === true) + ";"
+      }
+    }
+    if (shape === _fanRowsShape) return
+    _fanRowsShape = shape
+    fanRows = out
+  }
+
+  // Device sections in canonical order (CPU cooler, case hub, Crucial,
+  // K80 Nidec, Areca controller fan, RX 580), with the collapsed bucket of
+  // unnamed controllable channels — if any — after them.
+  readonly property var fanDeviceGroups: TempTabs.fanDeviceGroups(fanRows, TempTabs.CANONICAL_GROUP_ORDER)
+
+  readonly property var namedFanGroups: {
+    var all = fanDeviceGroups
+    var last = all.length > 0 ? all[all.length - 1] : null
+    return last !== null && last.key === "__unmapped__"
+      ? all.slice(0, all.length - 1)
+      : all
+  }
+
+  readonly property var unmappedFanGroup: {
+    var all = fanDeviceGroups
+    var last = all.length > 0 ? all[all.length - 1] : null
+    return last !== null && last.key === "__unmapped__" ? last : null
+  }
+
+  // The live fan object RtxFans binds to: the NVIDIA group's single
+  // percent-only fan from the current sweep (null when that source is out
+  // of the merge).
+  readonly property var rtxFan: {
+    var groups = tempReading ? (tempReading.groups || []) : []
+    for (var i = 0; i < groups.length; i++) {
+      if (groups[i].chip !== "NVIDIA") continue
+      var fans = groups[i].fans || []
+      return fans.length > 0 ? fans[0] : null
+    }
     return null
   }
 
@@ -640,33 +742,34 @@ Panel {
     }
   }
 
-  // One controllable fan: mode readback, an Auto button, and the duty
-  // slider. The slider spans 0-100% but applies Model.fanFloor on release —
-  // requests never drop below the 20% stall floor — and only release
-  // applies: dragging never writes. In manual mode the thumb sits on the
-  // value that was sent while the text beside it shows the pwm the sensors
-  // reads back; a successful write forces one fresh sample so both catch up.
-  component FanControlRow: Column {
+  // One fan channel, rendered exactly once — RPM, duty and mode in a
+  // single row; the old info-row-plus-controls duplication is gone.
+  // Controllable channels get the mode readback, an Auto button and the
+  // duty slider. The slider spans 0-100% but applies Model.fanFloor on
+  // release — requests never drop below the 20% stall floor — and only
+  // release applies: dragging never writes. In manual mode the thumb sits
+  // on the value that was sent while the text beside it shows the pwm the
+  // sensors reads back; a successful write forces one fresh sample so both
+  // catch up. Read-only channels (the Areca controller fan) show RPM and a
+  // "Read-only" word with no controls. The 3090 is not one of these rows:
+  // RtxFans.qml is.
+  component FanRow: Column {
     id: fanRow
 
-    // { chip, fan } from the frozen structure list; the live fan object is
-    // resolved fresh from the current sweep so pwm/mode follow the sensors.
+    // { chip, label, title, named, controllable, fan } from the frozen
+    // structure list; the live fan object is resolved fresh from the
+    // current sweep so pwm/mode follow the sensors.
     required property var modelData
-    readonly property string chip: modelData.chip
-    readonly property var identity: modelData.fan
-    readonly property var fan: root.tempFanFor(chip, identity.label) || identity
+    readonly property var fan: root.tempFanFor(modelData.chip, modelData.label) || modelData.fan
 
     // A fanctl run that exited nonzero: controls give way to the
     // unavailable note for this fan until the panel is rebuilt.
     property bool failed: false
     property real sentPercent: -1
 
-    readonly property bool helperReady: root.fanctlInstalled && !failed
-    // A pwm channel whose tach reads 0 still gets its slider: a fan with
-    // no speed wire on it cannot be seen spinning, and stays controllable.
-    readonly property bool empty: fan.rpm === 0
-    readonly property bool controllable: helperReady
-      && fan.controllable === true && !!fan.hwmon && !!fan.pwmName
+    readonly property bool controllable: modelData.controllable === true
+      && root.fanctlInstalled && !failed
+      && !!fan.hwmon && !!fan.pwmName
     readonly property bool manual: controllable && fan.pwmEnable === 1
     readonly property real livePercent: (fan.pwm === null || fan.pwm === undefined)
       ? -1 : Model.fanPercent(fan.pwm)
@@ -675,10 +778,49 @@ Panel {
       : (livePercent >= 0 ? livePercent : 0)
 
     width: parent ? parent.width : 0
-    spacing: Style.space(4)
+    spacing: Style.space(2)
 
+    // Which fan this row drives, then the accurate word from the fresh
+    // pwmN_enable readback: 0 is full speed (control disabled — never
+    // "Auto"), 1 manual, 2 the driver or board curve. A channel nothing
+    // may write reads "Read-only".
+    Item {
+      width: parent.width
+      height: Math.max(rowTitle.implicitHeight, rowMode.implicitHeight)
+
+      Text {
+        id: rowTitle
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - rowMode.width - Style.space(10)
+        textFormat: Text.PlainText
+        text: fanRow.modelData.title
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        elide: Text.ElideRight
+      }
+
+      Text {
+        id: rowMode
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: fanRow.controllable
+          ? TempTabs.modeText(fanRow.fan.pwmEnable)
+          : "Read-only"
+        color: fanRow.manual ? root.foreground : root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    // Only a channel the sensors says is controllable but the helper
+    // cannot drive (helper missing, run failed) shows the note; a channel
+    // with no pwm pair is a read-only row, not a broken control.
     Text {
-      visible: !fanRow.controllable
+      visible: !fanRow.controllable && fanRow.modelData.controllable === true
+      width: parent.width
       textFormat: Text.PlainText
       text: strings.t("panel.fanControlUnavailable")
       color: root.mutedColor
@@ -690,7 +832,7 @@ Panel {
     Item {
       visible: fanRow.controllable
       width: parent.width
-      height: Math.max(autoButton.implicitHeight, modeText.implicitHeight)
+      height: Style.space(22)
 
       Button {
         id: autoButton
@@ -702,30 +844,10 @@ Panel {
         onClicked: fanRow.applyAuto()
       }
 
-      Text {
-        id: modeText
-        anchors.left: autoButton.right
-        anchors.leftMargin: Style.space(8)
-        anchors.verticalCenter: parent.verticalCenter
-        textFormat: Text.PlainText
-        // Which fan this row drives, then the driver's word from the fresh
-        // pwmN_enable readback: a chip with several channels is otherwise
-        // a stack of identical sliders.
-        text: Model.fanTitle(fanRow.chip, fanRow.identity.label, root.fanNames) + "   " + strings.t(fanRow.manual ? "panel.fanManual" : "panel.fanAuto")
-        color: root.mutedColor
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-      }
-    }
-
-    Item {
-      visible: fanRow.controllable
-      width: parent.width
-      height: Style.space(22)
-
       PanelSlider {
         id: dutySlider
-        anchors.left: parent.left
+        anchors.left: autoButton.right
+        anchors.leftMargin: Style.space(8)
         anchors.right: liveText.left
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
@@ -743,6 +865,7 @@ Panel {
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
+        // RPM 0 is a real reading and is shown as 0.
         text: root.fanLiveText(fanRow.fan)
         color: root.mutedColor
         font.family: root.fontFamily
@@ -1081,6 +1204,213 @@ Panel {
 
   // ------------------------------------------------------------- temp detail
 
+  // An expandable disclosure row: the section header with its chevron.
+  // The rows a caller puts inside bind visible to the same section key;
+  // Column skips invisible children, so a collapsed section takes only
+  // the header's height. Open state lives in the panel (keyed), so it
+  // survives the rebuilds a shape change causes.
+  component TempDisclosure: Column {
+    id: disclosure
+
+    property string sectionKey: ""
+    property string title: ""
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(3)
+
+    Item {
+      width: parent.width
+      height: Style.space(20)
+
+      Text {
+        anchors.left: parent.left
+        anchors.leftMargin: Style.space(2)
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: (root.sectionOpen(disclosure.sectionKey) ? "▾ " : "▸ ") + disclosure.title
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.toggleSection(disclosure.sectionKey)
+      }
+    }
+  }
+
+  // One chip's temperatures, device-oriented: the named readings as rows
+  // (natural core sort — Core 2 before Core 10, the package sensor first),
+  // the raw index-named sensors ("Sensor 3") collapsed behind a technical
+  // disclosure until expanded. Fan channels are NOT listed here: the fan
+  // tab owns every channel row, exactly once.
+  component TempChipSection: Column {
+    id: chipSection
+
+    required property var modelData
+    readonly property string chip: modelData.chip
+    // Structure comes from the frozen group object — never from the live
+    // sweep (tempGroupFor's fresh object would rebuild these lists every
+    // sweep, killing any slider mid-drag). The rows below resolve the
+    // live reading per sweep through tempEntryFor instead.
+    readonly property string techKey: "tech:" + chip
+    readonly property int techCount: root.technicalEntries(modelData).length
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(3)
+
+    PanelSectionHeader {
+      text: Model.displayName(chipSection.chip)
+    }
+
+    Repeater {
+      model: root.friendlyEntries(chipSection.modelData)
+
+      KeyValueRow {
+        id: sensorRow
+        required property var modelData
+        readonly property var entry: root.tempEntryFor(chipSection.chip, modelData.label) || modelData
+        label: Model.displayLabel(modelData.label)
+        value: Model.formatTemp(entry.temp, root.fmt)
+        valueColor: root.levelColor(Model.tempLevel(entry.temp))
+      }
+    }
+
+    TempDisclosure {
+      visible: chipSection.techCount > 0
+      sectionKey: chipSection.techKey
+      title: "Technical sensors (" + chipSection.techCount + ")"
+
+      Repeater {
+        model: root.technicalEntries(chipSection.modelData)
+
+        KeyValueRow {
+          id: techRow
+          required property var modelData
+          readonly property var entry: root.tempEntryFor(chipSection.chip, modelData.label) || modelData
+          visible: root.sectionOpen(chipSection.techKey)
+          label: Model.displayLabel(modelData.label)
+          value: Model.formatTemp(entry.temp, root.fmt)
+          valueColor: root.levelColor(Model.tempLevel(entry.temp))
+        }
+      }
+    }
+  }
+
+  // One device's fan channels: the CPU cooler pair, the case hub channel
+  // (one pwm, the rear fan's tach, three front fans), the Crucial SSD's,
+  // the K80 Nidec, the Areca controller fan, the RX 580. The Areca
+  // section carries the wiring notes — factory read-only, and the hub
+  // Noctua with no separate tach line. Rows appear once each: no
+  // aggregate NVIDIA row (the 3090 is RtxFans), no info/control
+  // duplication.
+  component FanDeviceSection: Column {
+    id: deviceSection
+
+    required property var modelData
+    readonly property var section: modelData
+    readonly property bool isAreca: {
+      var rows = section.rows || []
+      for (var i = 0; i < rows.length; i++)
+        if (rows[i].chip === "Areca ARC-1882") return true
+      return false
+    }
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(3)
+
+    PanelSectionHeader {
+      text: deviceSection.section.title
+    }
+
+    Text {
+      visible: deviceSection.isAreca
+      width: parent.width
+      textFormat: Text.PlainText
+      wrapMode: Text.WordWrap
+      text: "Factory-managed by the card — read-only. The hub-powered Noctua has no separate tach."
+      color: root.mutedColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.italic: true
+    }
+
+    Repeater {
+      model: deviceSection.section.rows
+
+      FanRow {}
+    }
+  }
+
+  Component {
+    id: tempsTabComponent
+
+    Column {
+      width: parent ? parent.width : 0
+      spacing: Style.space(10)
+
+      Repeater {
+        model: root.tempGroups
+
+        TempChipSection {}
+      }
+
+      Text {
+        visible: root.tempGroups.length === 0
+        width: parent ? parent.width : 0
+        textFormat: Text.PlainText
+        text: "No temperature sources."
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.italic: true
+      }
+    }
+  }
+
+  Component {
+    id: fanTabComponent
+
+    Column {
+      width: parent ? parent.width : 0
+      spacing: Style.space(10)
+
+      Repeater {
+        model: root.namedFanGroups
+
+        FanDeviceSection {}
+      }
+
+      // The 3090's section, inserted once. Self-contained: it probes,
+      // polls and parses the omwatch-rtx-fans helper itself; only the
+      // theme source is handed in.
+      OmwatchLocal.RtxFans {
+        panelOpen: root.opened
+        width: parent.width
+        bar: root.bar
+      }
+
+      Repeater {
+        model: root.unmappedFanGroup === null ? [] : [root.unmappedFanGroup]
+
+        FanDeviceSection {}
+      }
+
+      Text {
+        visible: root.fanRows.length === 0 && root.rtxFan === null
+        width: parent ? parent.width : 0
+        textFormat: Text.PlainText
+        text: "No fan channels."
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.italic: true
+      }
+    }
+  }
+
   Component {
     id: tempDetail
 
@@ -1088,56 +1418,39 @@ Panel {
       width: parent ? parent.width : 0
       spacing: Style.space(12)
 
-      Repeater {
-        model: root.tempGroups
+      // The two tab chips. focusable false: bar-widget panels drive the
+      // cursor through the group, not the Tab key.
+      ButtonGroup {
+        width: parent.width
+        options: [
+          { value: "temps", label: strings.t("metric.temp") },
+          { value: "fans", label: "Fan Control" }
+        ]
+        value: root.tempTab
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        focusable: false
+        onChanged: function(value) { root.tempTab = value }
+      }
 
-        Column {
-          id: chipGroup
-          required property var modelData
-          readonly property string chip: modelData.chip
-          width: parent ? parent.width : 0
-          spacing: Style.space(4)
+      // The bounded, scrollable tab body: short content takes its own
+      // height, long content stops at the bound and scrolls inside (and
+      // only then — otherwise the drag belongs to the panel behind it).
+      Flickable {
+        id: tabScroll
+        width: parent.width
+        height: Math.min(tabLoader.implicitHeight, Style.space(300))
+        contentWidth: width
+        contentHeight: tabLoader.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
 
-          PanelSectionHeader {
-            text: Model.displayName(chipGroup.chip)
-          }
-
-          Repeater {
-            model: chipGroup.modelData.entries
-
-            KeyValueRow {
-              id: sensorRow
-              required property var modelData
-              // Structure comes from the frozen list; the reading itself
-              // resolves fresh from the current sweep.
-              readonly property var entry: root.tempEntryFor(chipGroup.chip, modelData.label) || modelData
-              label: Model.displayLabel(modelData.label)
-              value: Model.formatTemp(entry.temp, root.fmt)
-              valueColor: root.levelColor(Model.tempLevel(entry.temp))
-            }
-          }
-
-          Repeater {
-            model: chipGroup.modelData.fans || []
-
-            KeyValueRow {
-              id: fanInfoRow
-              required property var modelData
-              readonly property var fan: root.tempFanFor(chipGroup.chip, modelData.label) || modelData
-              label: Model.fanTitle(chipGroup.chip, modelData.label, root.fanNames)
-              value: root.fanValueText(fan)
-            }
-          }
-
-          Repeater {
-            model: (chipGroup.modelData.fans || []).filter(function(fan) {
-              return fan.controllable === true
-            }).map(function(fan) {
-              return { chip: chipGroup.chip, fan: fan }
-            })
-
-            FanControlRow {}
-          }
+        Loader {
+          id: tabLoader
+          width: parent.width
+          sourceComponent: root.tempTab === "fans" ? fanTabComponent : tempsTabComponent
         }
       }
     }

@@ -1,0 +1,1538 @@
+#!/usr/bin/env python3
+"""omwatch-rtx-fans: read and bounded control of the RTX 3090's two fans.
+
+Native NVML through ctypes (no bindings package, no Xorg, no Coolbits,
+no nvidia-settings anywhere). The card is selected by the exact model
+name "NVIDIA GeForce RTX 3090" AND its UUID; nothing else is ever
+touched (the Tesla K80 pair on this box is invisible to this tool by
+construction: it lives on the legacy 470 stack, and its model name never
+matches, and a UUID that does not resolve to a 3090 is refused).
+
+Reads are unprivileged and never write: status, preflight, tick (with the
+guard's state) only read unless a revert is due. Every write path
+(manual, auto) requires root: it self-escalates with `sudo -n`, re-resolves
+the device by UUID and re-checks the exact model name immediately before
+each write, and refuses the write modes outright when the
+restore-to-driver path cannot be proven available (missing setter
+symbols, unreadable fan policy, policy value outside the two known
+values).
+
+Modes, all explicit user choices; nothing is written on load:
+  auto    driver control (policy TEMPERATURE_CONTINOUS_SW plus
+          SetDefaultFanSpeed_v2, the restore documented in nvml.h).
+  manual  fixed percent, one value for both fans or per-fan pairs.
+  curve   the temperature-band curve from the original fan_curve.py mod
+          (MasterControl-Share-Clean/rocm-gfx803), ported from its Xorg
+          nvidia-settings writer to NVML under this tool's supervisor:
+            <=40C -> 55% | <=50C -> 65% | <=58C -> 75% | <=64C -> 85%
+            <=70C -> 95% |  >70C -> 100%
+          with its hysteresis (a band change applies only after the
+          temperature moves 2+ degrees past the current band boundary,
+          or after 5 minutes since the last change, and only when the
+          value differs from the last commanded one). Opt-in, never a
+          default.
+
+RPM: nvmlDeviceGetFanSpeedRPM(device, pointer-to-Info) with exactly two
+arguments. Info is {version, fan, speed}, all c_uint; version =
+sizeof(Info) | (1 << 24), fan is the index, speed is the out value. The
+index is never passed as the second argument. On a nonzero rc the
+percentage read stays the source of truth (rpm null).
+
+A manual or curve override is held by a detached root guard process on a
+short lease. It reverts to the driver's own control when the lease
+expires, the UI heartbeat goes stale, the GPU gets too hot, the
+temperature cannot be read, the device identity changes, or the guard
+itself dies (a tombstone child notices and reverts). A revert is only
+finished when the policy readback confirms AUTO on every fan: a failed
+or transiently blocked restore (device lookup included) keeps the
+supervised state and the revert evidence on disk and retries, in the
+guard, in the tombstone, and in `auto`, until verified. The panel
+closing stops the heartbeat, so a left-open-and-forgotten override
+cannot outlive the panel by more than the stale window, and nothing can
+outlive the hard lease cap. Leases are clamped to 1-900 s and the stale
+window to 1-90 s regardless of what a caller passes.
+
+Dev/test hooks, all off by default and inert in production:
+  OMWATCH_RTX_FANS_NVML_LIB      load this shared object instead of
+                                 libnvidia-ml.so.1. Implies test mode: no
+                                 guard daemon is ever spawned and the
+                                 TEST_ROOT hook below is honored.
+  OMWATCH_RTX_FANS_TEST_ROOT     pretend euid is 0. Only honored when
+                                 OMWATCH_RTX_FANS_NVML_LIB is also set, so
+                                 it can never weaken a real privileged run.
+  OMWATCH_RTX_FANS_NO_ESCALATE   never invoke sudo; privileged commands
+                                 refuse instead of escalating. Test mode
+                                 implies this: it never escalates, with or
+                                 without the flag.
+  OMWATCH_RTX_FANS_RUNDIR        override /run/omwatch-rtx-fans.
+  OMWATCH_RTX_FANS_HEARTBEAT     override the heartbeat file path.
+  OMWATCH_RTX_FANS_CURVE         override the band table
+                                 ("40:55,50:65,58:75,64:85,70:95").
+
+Runtime contract with the panel: the deployed binary lives at
+/home/user/.local/bin/omwatch-rtx-fans (Master Control installs
+tools/omwatch-rtx-fans there, like omwatch-k80). The panel calls
+`status --json [--touch]` unprivileged and manual/auto through the same
+fixed path; the tool escalates itself, the panel never runs sudo.
+"""
+
+import argparse
+import ctypes
+import json
+import os
+import signal
+import sys
+import tempfile
+import time
+
+RTX_MODEL = "NVIDIA GeForce RTX 3090"
+
+# nvml.h (CUDA 13.x, driver 620.85.02): the policy is one unsigned int with
+# exactly two values on this generation.
+POLICY_AUTO = 0    # NVML_FAN_POLICY_TEMPERATURE_CONTINOUS_SW, the driver curve
+POLICY_MANUAL = 1  # NVML_FAN_POLICY_MANUAL
+POLICY_NAMES = {POLICY_AUTO: "auto", POLICY_MANUAL: "manual"}
+
+PCT_FLOOR = 30   # the driver's own minimum fan speed on this card (min/max reads 30-100)
+PCT_CEIL = 100
+
+TICK_S = 1.0
+STALE_S_DEFAULT = 90
+STALE_S_MAX = 90
+HARD_TTL_S_DEFAULT = 900
+THERMAL_C_DEFAULT = 84
+THERMAL_C_MIN = 60
+THERMAL_C_MAX = 90
+TEMP_FAIL_TICKS = 5
+DEVICE_LOST_TICKS = 3
+REVERT_RETRY_TICKS = 60
+
+# The original mod's curve and gates, kept verbatim. Bands are
+# (upper_temp_inclusive, fan_percent), ascending; hotter than the last band
+# falls back to CURVE_FALLBACK_PCT. No Xorg path: the writer is NVML here.
+CURVE_BANDS_DEFAULT = ((40, 55), (50, 65), (58, 75), (64, 85), (70, 95))
+CURVE_FALLBACK_PCT = 100
+CURVE_HYSTERESIS_C = 2.0
+CURVE_RESYNC_S = 300.0
+
+RUNDIR_DEFAULT = "/run/omwatch-rtx-fans"
+STATE_FILE = "state.json"
+REVERT_FILE = "last-revert.json"
+GUARD_LOG = "guard.log"
+
+NVML_ERROR_NOT_SUPPORTED = 2
+
+EXIT_OK = 0
+EXIT_DEVICE = 1
+EXIT_USAGE = 2
+EXIT_REFUSED = 3
+EXIT_APPLY = 4
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr)
+
+
+def now():
+    return time.time()
+
+
+def heartbeat_default_path():
+    env = os.environ.get("OMWATCH_RTX_FANS_HEARTBEAT")
+    if env:
+        return env
+    uid = os.environ.get("SUDO_UID")
+    uid = int(uid) if uid is not None and uid.isdigit() else os.getuid()
+    return "/run/user/%d/omwatch-rtx-fans.heartbeat" % uid
+
+
+def rundir():
+    return os.environ.get("OMWATCH_RTX_FANS_RUNDIR", RUNDIR_DEFAULT)
+
+
+def state_path():
+    return os.path.join(rundir(), STATE_FILE)
+
+
+def is_test_mode():
+    return bool(os.environ.get("OMWATCH_RTX_FANS_NVML_LIB"))
+
+
+def effective_euid():
+    # TEST_ROOT is coupled to the fake-library hook so a production run can
+    # never talk itself into believing it is root.
+    if is_test_mode() and os.environ.get("OMWATCH_RTX_FANS_TEST_ROOT") == "1":
+        return 0
+    return os.geteuid()
+
+
+def curve_bands():
+    """The band table, env-overridable for tests."""
+    raw = os.environ.get("OMWATCH_RTX_FANS_CURVE")
+    if not raw:
+        return CURVE_BANDS_DEFAULT
+    bands = []
+    for part in raw.split(","):
+        upper, _, pct = part.partition(":")
+        bands.append((float(upper), float(pct)))
+    return tuple(bands)
+
+
+def curve_pct(temp, bands=None):
+    """Pure temperature -> fan percent mapping (the original mod's math)."""
+    for upper, pct in (bands if bands is not None else curve_bands()):
+        if temp <= upper:
+            return pct
+    return CURVE_FALLBACK_PCT
+
+
+def band_edges(bands):
+    """Per-target band edges (low, high) for the hysteresis gate."""
+    edges = {}
+    low = None
+    for upper, pct in bands:
+        edges[pct] = (low, upper)
+        low = upper
+    edges[CURVE_FALLBACK_PCT] = (low, None)
+    return edges
+
+
+def curve_should_apply(current, target, temp, seconds_since_change, bands=None):
+    """Hysteresis gate: may a *differing* target be applied now?
+
+    current is None right after engage (always allowed). After
+    CURVE_RESYNC_S a change is allowed without the degree crossing.
+    Same target: never rewrite.
+    """
+    if target == current:
+        return False
+    if current is None:
+        return True
+    if seconds_since_change >= CURVE_RESYNC_S:
+        return True
+    edges = band_edges(bands if bands is not None else curve_bands())
+    if current not in edges:
+        return True  # unknown commanded value: recover control immediately
+    low, high = edges[current]
+    if target > current:  # heating: must be past the upper edge plus hysteresis
+        return high is not None and temp >= high + CURVE_HYSTERESIS_C
+    # cooling: must be below the lower edge minus hysteresis
+    return low is not None and temp <= low - CURVE_HYSTERESIS_C
+
+
+def validate_bands(bands):
+    """A curve is usable only if it stays inside the write bounds and
+    ascends strictly. Returns an error string or None."""
+    if not bands:
+        return "empty curve"
+    last = None
+    for upper, pct in bands:
+        if last is not None and upper <= last:
+            return "band temps must ascend strictly"
+        if pct < PCT_FLOOR or pct > PCT_CEIL:
+            return "band percent %.0f outside the %d-%d bounds" % (pct, PCT_FLOOR, PCT_CEIL)
+        last = upper
+    if not (PCT_FLOOR <= CURVE_FALLBACK_PCT <= PCT_CEIL):
+        return "fallback percent out of bounds"
+    return None
+
+
+class Nvml:
+    """ctypes bindings for the NVML functions this tool uses.
+
+    Signatures follow /opt/cuda/include/nvml.h (CUDA 13.x generation,
+    matching driver 620.85.02). Note the asymmetry on this driver: the
+    getter is nvmlDeviceGetFanControlPolicy_v2, the setter is the
+    unversioned nvmlDeviceSetFanControlPolicy, and nvmlDeviceGetFanSpeedRPM
+    takes a versioned nvmlFanSpeedInfo_t struct, not an int pointer.
+    """
+
+    def __init__(self, libpath=None):
+        path = libpath or "libnvidia-ml.so.1"
+        self.lib = ctypes.CDLL(path)
+        self.capabilities = {}
+        self._rpm_supported = True
+        self._declare()
+
+    def _declare(self):
+        lib = self.lib
+
+        def declare(name, *args):
+            fn = getattr(lib, name, None)
+            if fn is None:
+                self.capabilities[name] = False
+                return None
+            self.capabilities[name] = True
+            fn.argtypes = args
+            fn.restype = ctypes.c_int
+            return fn
+
+        self._f_init = declare("nvmlInit_v2")
+        self._f_shutdown = declare("nvmlShutdown")
+        err = getattr(lib, "nvmlErrorString", None)
+        if err is not None:
+            err.restype = ctypes.c_char_p
+            err.argtypes = [ctypes.c_int]
+        self._f_errstr = err
+        self._f_driver_version = declare(
+            "nvmlSystemGetDriverVersion", ctypes.c_char_p, ctypes.c_uint)
+        self._f_count = declare("nvmlDeviceGetCount_v2", ctypes.POINTER(ctypes.c_uint))
+        self._f_by_index = declare(
+            "nvmlDeviceGetHandleByIndex_v2", ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        self._f_by_uuid = declare(
+            "nvmlDeviceGetHandleByUUID", ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))
+        self._f_name = declare(
+            "nvmlDeviceGetName", ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint)
+        self._f_uuid = declare(
+            "nvmlDeviceGetUUID", ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint)
+        self._f_num_fans = declare(
+            "nvmlDeviceGetNumFans", ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint))
+        self._f_fan_speed = declare(
+            "nvmlDeviceGetFanSpeed_v2", ctypes.c_void_p, ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint))
+        self._f_fan_rpm = declare(
+            "nvmlDeviceGetFanSpeedRPM", ctypes.c_void_p, ctypes.POINTER(FanSpeedInfo))
+        self._f_policy_get = declare(
+            "nvmlDeviceGetFanControlPolicy_v2", ctypes.c_void_p, ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint))
+        self._f_policy_set = declare(
+            "nvmlDeviceSetFanControlPolicy", ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint)
+        self._f_speed_set = declare(
+            "nvmlDeviceSetFanSpeed_v2", ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint)
+        self._f_speed_default = declare(
+            "nvmlDeviceSetDefaultFanSpeed_v2", ctypes.c_void_p, ctypes.c_uint)
+        self._f_temp = declare(
+            "nvmlDeviceGetTemperature", ctypes.c_void_p, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint))
+        self._f_minmax = declare(
+            "nvmlDeviceGetMinMaxFanSpeed", ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint))
+
+    def init(self):
+        if self._f_init is None:
+            return 1
+        return self._f_init()
+
+    def shutdown(self):
+        if self._f_shutdown is None:
+            return 0
+        return self._f_shutdown()
+
+    def error_string(self, rc):
+        if self._f_errstr is None:
+            return "nvml error %d" % rc
+        s = self._f_errstr(rc)
+        return (s or b"").decode(errors="replace")
+
+    def driver_version(self):
+        if self._f_driver_version is None:
+            return None
+        buf = ctypes.create_string_buffer(96)
+        rc = self._f_driver_version(buf, 96)
+        return buf.value.decode(errors="replace") if rc == 0 else None
+
+    def device_count(self):
+        out = ctypes.c_uint(0)
+        rc = self._f_count(ctypes.byref(out)) if self._f_count else 1
+        return (rc, out.value)
+
+    def device_by_index(self, index):
+        dev = ctypes.c_void_p()
+        rc = self._f_by_index(index, ctypes.byref(dev)) if self._f_by_index else 1
+        return (rc, dev)
+
+    def device_by_uuid(self, uuid):
+        dev = ctypes.c_void_p()
+        rc = self._f_by_uuid(uuid.encode(), ctypes.byref(dev)) if self._f_by_uuid else 1
+        return (rc, dev)
+
+    def name(self, dev):
+        buf = ctypes.create_string_buffer(128)
+        rc = self._f_name(dev, buf, 128) if self._f_name else 1
+        return (rc, buf.value.decode(errors="replace"))
+
+    def uuid(self, dev):
+        buf = ctypes.create_string_buffer(160)
+        rc = self._f_uuid(dev, buf, 160) if self._f_uuid else 1
+        return (rc, buf.value.decode(errors="replace"))
+
+    def num_fans(self, dev):
+        out = ctypes.c_uint(0)
+        rc = self._f_num_fans(dev, ctypes.byref(out)) if self._f_num_fans else 1
+        return (rc, out.value)
+
+    def fan_speed(self, dev, fan):
+        out = ctypes.c_uint(0)
+        rc = self._f_fan_speed(dev, fan, ctypes.byref(out)) if self._f_fan_speed else 1
+        return (rc, out.value)
+
+    def fan_rpm(self, dev, fan):
+        # RPM goes through the versioned nvmlFanSpeedInfo_t:
+        #   { unsigned version; unsigned fan; unsigned speed; }
+        # version = sizeof | (1 << 24). A wrong ABI here segfaults the
+        # process against the real driver, so the struct is exact and a
+        # NOT_SUPPORTED result permanently disables RPM reads.
+        if not self._rpm_supported or self._f_fan_rpm is None:
+            return (NVML_ERROR_NOT_SUPPORTED, None)
+        info = FanSpeedInfo(version=FanSpeedInfo.V1, fan=fan, speed=0)
+        rc = self._f_fan_rpm(dev, ctypes.byref(info))
+        if rc == NVML_ERROR_NOT_SUPPORTED:
+            self._rpm_supported = False
+            return (rc, None)
+        if rc != 0:
+            return (rc, None)
+        return (0, info.speed)
+
+    def policy(self, dev, fan):
+        out = ctypes.c_uint(0)
+        rc = self._f_policy_get(dev, fan, ctypes.byref(out)) if self._f_policy_get else 1
+        return (rc, out.value)
+
+    def set_policy(self, dev, fan, policy):
+        if self._f_policy_set is None:
+            return 1
+        return self._f_policy_set(dev, fan, ctypes.c_uint(policy))
+
+    def set_speed(self, dev, fan, pct):
+        if self._f_speed_set is None:
+            return 1
+        return self._f_speed_set(dev, fan, ctypes.c_uint(pct))
+
+    def set_default_speed(self, dev, fan):
+        if self._f_speed_default is None:
+            return 1
+        return self._f_speed_default(dev, fan)
+
+    def temperature(self, dev):
+        out = ctypes.c_uint(0)
+        rc = self._f_temp(dev, 0, ctypes.byref(out)) if self._f_temp else 1
+        return (rc, out.value)
+
+    def min_max_fan_speed(self, dev):
+        mn = ctypes.c_uint(0)
+        mx = ctypes.c_uint(0)
+        rc = self._f_minmax(dev, ctypes.byref(mn), ctypes.byref(mx)) if self._f_minmax else 1
+        return (rc, mn.value, mx.value)
+
+
+class FanSpeedInfo(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint), ("fan", ctypes.c_uint), ("speed", ctypes.c_uint)]
+    # NVML_STRUCT_VERSION(FanSpeedInfo, 1) = sizeof(v1) | (1 << 24)
+    V1 = None
+
+
+FanSpeedInfo.V1 = ctypes.sizeof(FanSpeedInfo) | (1 << 24)
+
+
+def nvml_for_read():
+    nv = Nvml(os.environ.get("OMWATCH_RTX_FANS_NVML_LIB"))
+    rc = nv.init()
+    if rc != 0:
+        eprint("nvmlInit_v2 failed: %s" % nv.error_string(rc))
+        return None
+    return nv
+
+
+def enumerate_devices(nv):
+    rc, count = nv.device_count()
+    if rc != 0:
+        return None, "device count failed: %s" % nv.error_string(rc)
+    devices = []
+    for i in range(count):
+        rc, dev = nv.device_by_index(i)
+        if rc != 0:
+            continue
+        _, name = nv.name(dev)
+        _, uuid = nv.uuid(dev)
+        devices.append({"index": i, "name": name, "uuid": uuid})
+    return devices, None
+
+
+def resolve_device(nv, uuid_pin=None):
+    """Pick the RTX 3090 by exact model name, optionally pinned by UUID.
+
+    Returns (device_handle, identity, error). Anything that is not the
+    exact RTX 3090 model string is never a candidate, whatever its UUID.
+    """
+    devices, err = enumerate_devices(nv)
+    if err is not None:
+        return None, None, err
+    candidates = [d for d in devices if d["name"] == RTX_MODEL]
+    if uuid_pin:
+        pinned = [d for d in candidates if d["uuid"] == uuid_pin]
+        if not pinned:
+            return None, None, ("uuid %s is not an %s on this system" % (uuid_pin, RTX_MODEL))
+        chosen = pinned[0]
+    elif len(candidates) == 1:
+        chosen = candidates[0]
+    elif len(candidates) == 0:
+        return None, None, ("no %s found (seen: %s)" % (
+            RTX_MODEL, ", ".join(d["name"] or "unknown" for d in devices) or "none"))
+    else:
+        return None, None, ("multiple %s found, pass --uuid: %s" % (
+            RTX_MODEL, ", ".join(d["uuid"] for d in candidates)))
+
+    rc, dev = nv.device_by_uuid(chosen["uuid"])
+    if rc != 0:
+        return None, None, ("handle by uuid failed: %s" % nv.error_string(rc))
+    rc, name_now = nv.name(dev)
+    if rc != 0 or name_now != RTX_MODEL:
+        return None, None, ("device identity check failed: %s" %
+                            (nv.error_string(rc) if rc != 0 else name_now))
+    identity = {"index": chosen["index"], "name": name_now, "uuid": chosen["uuid"]}
+    return dev, identity, None
+
+
+def read_fans(nv, dev, fan_count):
+    fans = []
+    errors = []
+    for fan in range(fan_count):
+        row = {"fan": fan, "percent": None, "rpm": None, "policy": None,
+               "policyName": None, "target": None, "error": None}
+        rc, pct = nv.fan_speed(dev, fan)
+        if rc == 0:
+            row["percent"] = pct
+        else:
+            row["error"] = "speed: %s" % nv.error_string(rc)
+            errors.append(row["error"])
+        rc, rpm = nv.fan_rpm(dev, fan)
+        if rc == 0:
+            row["rpm"] = rpm
+        elif rc != NVML_ERROR_NOT_SUPPORTED and fan_count > 0:
+            row["error"] = (row["error"] or "") + " rpm: %s" % nv.error_string(rc)
+        rc, pol = nv.policy(dev, fan)
+        if rc == 0:
+            row["policy"] = pol
+            row["policyName"] = POLICY_NAMES.get(pol, "unknown:%d" % pol)
+        else:
+            row["error"] = (row["error"] or "") + " policy: %s" % nv.error_string(rc)
+            errors.append("policy: %s" % nv.error_string(rc))
+        fans.append(row)
+    return fans, errors
+
+
+def capabilities_of(nv):
+    caps = {
+        "setFanSpeed": bool(nv.capabilities.get("nvmlDeviceSetFanSpeed_v2")),
+        "setFanControlPolicy": bool(nv.capabilities.get("nvmlDeviceSetFanControlPolicy")),
+        "setDefaultFanSpeed": bool(nv.capabilities.get("nvmlDeviceSetDefaultFanSpeed_v2")),
+        "rpm": nv._rpm_supported and bool(nv.capabilities.get("nvmlDeviceGetFanSpeedRPM")),
+    }
+    return caps
+
+
+def read_state():
+    try:
+        with open(state_path(), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(state):
+    d = rundir()
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".state.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, state_path())
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def write_revert_record(reason, errors, attempts=0, verified=False):
+    d = rundir()
+    try:
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        rec = {"reason": reason, "at": now(), "errors": errors,
+               "attempts": attempts, "verified": verified}
+        fd, tmp = tempfile.mkstemp(prefix=".revert.", dir=d)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(d, REVERT_FILE))
+    except OSError:
+        pass
+
+
+def read_revert_record():
+    try:
+        with open(os.path.join(rundir(), REVERT_FILE), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def heartbeat_age(path):
+    try:
+        return max(0.0, now() - os.stat(path).st_mtime)
+    except OSError:
+        return None
+
+
+def restore_driver_control(nv, dev, fans):
+    """Back to the driver: explicit policy + the header-documented default
+    speed restore, both idempotent, best effort per fan."""
+    errors = []
+    for fan in fans:
+        rc = nv.set_policy(dev, fan, POLICY_AUTO)
+        if rc != 0:
+            errors.append("fan%d policy: %s" % (fan, nv.error_string(rc)))
+        rc = nv.set_default_speed(dev, fan)
+        if rc != 0:
+            errors.append("fan%d default speed: %s" % (fan, nv.error_string(rc)))
+    return errors
+
+
+def restore_verified(nv, dev, fans):
+    """True only when every fan's policy readback confirms AUTO."""
+    for fan in fans:
+        rc, pol = nv.policy(dev, fan)
+        if rc != 0 or pol != POLICY_AUTO:
+            return False
+    return True
+
+
+def revert_to_driver(nv, state, reason, dev=None, attempts=0):
+    """Restore driver control and verify it before considering it done.
+
+    Verified: the revert evidence is recorded and the supervised state and
+    the heartbeat are removed. Unverified (write failure, readback
+    disagreement, transient device lookup failure): the evidence is
+    recorded with the attempt count and NEVER erased, and the state and
+    heartbeat are kept so supervision can retry.
+    """
+    errors = []
+    fans = sorted(int(k) for k in (state or {}).get("fans", {}).keys())
+    verified = False
+    if dev is not None and fans:
+        errors = restore_driver_control(nv, dev, fans)
+        if not errors:
+            verified = restore_verified(nv, dev, fans)
+            if not verified:
+                errors.append("policy readback did not confirm auto")
+    elif fans:
+        errors.append("device lookup failed; nothing written")
+    write_revert_record(reason, errors, attempts=attempts, verified=verified)
+    if verified:
+        unlink_quiet(state_path())
+        hb = (state or {}).get("heartbeat")
+        if hb:
+            unlink_quiet(hb)
+    return {"reverted": reason, "verified": verified, "errors": errors}
+
+
+def guard_tick(nv, state, mem):
+    """One guard decision cycle. Returns a dict describing what it did.
+
+    This function is the guard loop's body and the test surface for the
+    failsafe: everything (stale, thermal, ttl, identity, external
+    restore, curve gate) is decided here, from the state file and the
+    heartbeat only. `mem` carries failure streaks and the curve gate
+    state across ticks; the guard daemon keeps it in memory, CLI ticks
+    and tests pass their own dict.
+    """
+    if state is None:
+        return {"done": True, "reason": "state-gone", "actions": []}
+    hb_path = state.get("heartbeat")
+    stale_after = float(state.get("staleAfter", STALE_S_DEFAULT))
+    thermal_c = float(state.get("thermalC", THERMAL_C_DEFAULT))
+    lease_ends_at = float(state.get("leaseEndsAt", 0))
+    uuid = state.get("uuid")
+    mode = state.get("mode", "manual")
+    fan_pcts = {int(k): int(v) for k, v in (state.get("fans") or {}).items()}
+
+    age = heartbeat_age(hb_path) if hb_path else None
+    if age is None or age > stale_after:
+        return {"done": True, "reason": "stale", "actions": ["revert"]}
+
+    if now() >= lease_ends_at:
+        return {"done": True, "reason": "ttl-expired", "actions": ["revert"]}
+
+    rc, dev = nv.device_by_uuid(uuid)
+    if rc != 0:
+        mem["device"] = mem.get("device", 0) + 1
+        if mem["device"] >= DEVICE_LOST_TICKS:
+            return {"done": True, "reason": "device-lost", "actions": ["revert"]}
+        return {"done": False, "reason": "device-unresolved", "actions": []}
+    _, name_now = nv.name(dev)
+    if name_now != RTX_MODEL:
+        mem["device"] = mem.get("device", 0) + 1
+        if mem["device"] >= DEVICE_LOST_TICKS:
+            return {"done": True, "reason": "identity-changed", "actions": ["revert"]}
+        return {"done": False, "reason": "identity-unverified", "actions": []}
+    mem["device"] = 0
+
+    rc, temp = nv.temperature(dev)
+    temp_read_ok = rc == 0
+    if rc == 0:
+        mem["temp"] = 0
+        if temp >= thermal_c:
+            return {"done": True, "reason": "thermal", "actions": ["revert"]}
+    else:
+        mem["temp"] = mem.get("temp", 0) + 1
+        if mem["temp"] >= TEMP_FAIL_TICKS:
+            return {"done": True, "reason": "temp-unreadable", "actions": ["revert"]}
+
+    actions = []
+    for fan in sorted(fan_pcts):
+        rc, pol = nv.policy(dev, fan)
+        if rc == 0 and pol == POLICY_AUTO:
+            # Someone restored driver control under us; nothing to hold.
+            return {"done": True, "reason": "policy-restored-externally", "actions": []}
+        if rc != 0:
+            mem["policy"] = mem.get("policy", 0) + 1
+            if mem["policy"] >= TEMP_FAIL_TICKS:
+                return {"done": True, "reason": "policy-unreadable", "actions": ["revert"]}
+            return {"done": False, "reason": "policy-unreadable-once", "actions": []}
+        mem["policy"] = 0
+
+    if mode == "curve":
+        # Band lookup from the original mod, gated by its hysteresis. The
+        # temperature must be readable to move a band; a blind re-assert of
+        # the last commanded value is still fine when it is not.
+        if not temp_read_ok:
+            return {"done": False, "reason": "hold", "actions": ["curve hold (temp unreadable)"]}
+        bands = curve_bands()
+        target = curve_pct(temp, bands)
+        changed_at = float(mem.get("curveChangedAt", 0) or state.get("curveChangedAt", 0) or 0)
+        current = mem.get("curvePct", state.get("curvePct"))
+        current = int(current) if current is not None else None
+        if curve_should_apply(current, target, temp, now() - changed_at, bands):
+            errors = []
+            for fan in sorted(fan_pcts):
+                rc = nv.set_speed(dev, fan, target)
+                if rc != 0:
+                    errors.append(nv.error_string(rc))
+            if errors:
+                mem["apply"] = mem.get("apply", 0) + 1
+                if mem["apply"] >= TEMP_FAIL_TICKS:
+                    return {"done": True, "reason": "reassert-failed", "actions": ["revert"]}
+                return {"done": False, "reason": "apply-failed-once",
+                        "actions": [], "errors": errors}
+            mem["apply"] = 0
+            mem["curvePct"] = target
+            mem["curveChangedAt"] = now()
+            return {"done": False, "reason": "hold",
+                    "actions": ["curve %d%% at %.0fC" % (target, temp)],
+                    "statePatch": {"curvePct": target,
+                                   "curveChangedAt": mem["curveChangedAt"]}}
+        return {"done": False, "reason": "hold",
+                "actions": ["curve hold %s at %.0fC" % (current, temp)]}
+
+    # Fixed manual targets: re-assert every tick, idempotently.
+    for fan, pct in sorted(fan_pcts.items()):
+        rc = nv.set_speed(dev, fan, pct)
+        if rc != 0:
+            mem["apply"] = mem.get("apply", 0) + 1
+            if mem["apply"] >= TEMP_FAIL_TICKS:
+                return {"done": True, "reason": "reassert-failed", "actions": ["revert"]}
+        else:
+            mem["apply"] = 0
+            actions.append("assert fan%d %d%%" % (fan, pct))
+    return {"done": False, "reason": "hold", "actions": actions}
+
+
+def escalate_argv(extra):
+    py = sys.executable or "python3"
+    return ["sudo", "-n", py, os.path.abspath(__file__)] + extra
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(args):
+    nv = nvml_for_read()
+    if nv is None:
+        print(json.dumps({"error": "nvml-unavailable",
+                          "detail": "libnvidia-ml could not be loaded or initialized"}))
+        return EXIT_DEVICE
+    try:
+        dev, identity, err = resolve_device(nv, args.uuid)
+        out = {"schema": 1, "driver": nv.driver_version()}
+        devices, derr = enumerate_devices(nv)
+        out["devicesSeen"] = devices or []
+        if derr:
+            out["errors"] = [derr]
+        if err is not None:
+            out["error"] = "no-device"
+            out["detail"] = err
+            print(json.dumps(out, sort_keys=True))
+            return EXIT_DEVICE
+
+        rc, fan_count = nv.num_fans(dev)
+        if rc != 0:
+            out["error"] = "num-fans-failed"
+            out["detail"] = nv.error_string(rc)
+            print(json.dumps(out, sort_keys=True))
+            return EXIT_DEVICE
+        rc, temp = nv.temperature(dev)
+        rcmm, mn, mx = nv.min_max_fan_speed(dev)
+        fans, ferrs = read_fans(nv, dev, fan_count)
+
+        state = read_state()
+        hb_path = args.heartbeat or heartbeat_default_path()
+        touched = False
+        if args.touch and hb_path:
+            try:
+                with open(hb_path, "a"):
+                    pass
+                os.utime(hb_path)
+                touched = True
+            except OSError as exc:
+                out.setdefault("errors", []).append("heartbeat: %s" % exc)
+
+        manual = {"active": False, "mode": None}
+        if state:
+            manual = {
+                "active": True,
+                "mode": state.get("mode", "manual"),
+                "fans": state.get("fans") or {},
+                "engagedAt": state.get("engagedAt"),
+                "leaseEndsAt": state.get("leaseEndsAt"),
+                "staleAfter": state.get("staleAfter"),
+                "thermalC": state.get("thermalC"),
+                "guardPid": state.get("guardPid"),
+                "tombPid": state.get("tombPid"),
+                "heartbeatAgeSec": heartbeat_age(state.get("heartbeat") or hb_path),
+                "curvePct": state.get("curvePct"),
+                "curveBands": [list(b) for b in state.get("curveBands", [])],
+                "curveHysteresisC": state.get("curveHysteresisC"),
+                "curveResyncS": state.get("curveResyncS"),
+            }
+        last_revert = read_revert_record()
+        if last_revert:
+            out["lastRevert"] = last_revert
+
+        out.update({
+            "gpu": identity,
+            "tempC": temp if rc == 0 else None,
+            "fanCount": fan_count,
+            "fanRange": {"min": mn if rcmm == 0 else PCT_FLOOR,
+                         "max": mx if rcmm == 0 else PCT_CEIL},
+            "fans": fans,
+            "manual": manual,
+            "heartbeat": {"path": hb_path, "ageSec": heartbeat_age(hb_path),
+                          "touched": touched},
+            "capabilities": capabilities_of(nv),
+        })
+        if ferrs:
+            out["errors"] = out.get("errors", []) + ferrs
+        print(json.dumps(out, sort_keys=True))
+        return EXIT_OK
+    finally:
+        nv.shutdown()
+
+
+def preflight_checks(nv, args):
+    """Everything manual mode needs, verified without writing."""
+    problems = []
+    dev, identity, err = resolve_device(nv, args.uuid)
+    if err is not None:
+        problems.append(err)
+        return {"ok": False, "problems": problems, "identity": None}
+    caps = capabilities_of(nv)
+    for k in ("setFanSpeed", "setFanControlPolicy", "setDefaultFanSpeed"):
+        if not caps[k]:
+            problems.append("missing NVML function for %s" % k)
+    rc, fan_count = nv.num_fans(dev)
+    if rc != 0:
+        problems.append("numFans: %s" % nv.error_string(rc))
+    else:
+        for fan in range(fan_count):
+            rc, pol = nv.policy(dev, fan)
+            if rc != 0:
+                problems.append("fan%d policy unreadable: %s" % (fan, nv.error_string(rc)))
+            elif pol not in POLICY_NAMES:
+                problems.append("fan%d policy %d unknown; restore target not guaranteed" % (fan, pol))
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "identity": identity,
+        "fanCount": fan_count if rc == 0 else None,
+        "capabilities": caps,
+        "euid": effective_euid(),
+    }
+
+
+def cmd_preflight(args):
+    nv = nvml_for_read()
+    if nv is None:
+        print(json.dumps({"ok": False, "problems": ["nvml-unavailable"]}))
+        return EXIT_DEVICE
+    try:
+        checks = preflight_checks(nv, args)
+        privileged_here = effective_euid() == 0
+        checks["privileged"] = privileged_here
+        if not privileged_here and os.environ.get("OMWATCH_RTX_FANS_NO_ESCALATE") != "1" \
+                and not is_test_mode():
+            # Confirm the root path the writes will actually take, without
+            # writing: rerun this same read-only check under sudo -n.
+            import subprocess
+            try:
+                proc = subprocess.run(
+                    escalate_argv(["preflight", "--root-probe"]),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=15, check=False)
+                line = (proc.stdout or b"").strip().split(b"\n")[0] if proc.stdout else b""
+                root_json = {}
+                try:
+                    root_json = json.loads(line.decode(errors="replace"))
+                except ValueError:
+                    root_json = {}
+                checks["privilegedPath"] = bool(root_json.get("root"))
+                if not checks["privilegedPath"]:
+                    checks["problems"] = checks.get("problems", []) + \
+                        ["sudo -n preflight failed: %s" %
+                         ((proc.stderr or b"").decode(errors="replace").strip() or
+                          "exit %d" % proc.returncode)]
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                checks["privilegedPath"] = False
+                checks["problems"] = checks.get("problems", []) + \
+                    ["sudo -n unavailable: %s" % exc]
+        elif is_test_mode():
+            checks["privilegedPath"] = privileged_here
+        else:
+            checks["privilegedPath"] = privileged_here
+        checks["ok"] = checks["ok"] and checks["privilegedPath"]
+        print(json.dumps(checks, sort_keys=True))
+        return EXIT_OK if checks["ok"] else EXIT_REFUSED
+    finally:
+        nv.shutdown()
+
+
+def cmd_preflight_root_probe(args):
+    print(json.dumps({"root": effective_euid() == 0}))
+    return EXIT_OK
+
+
+def require_privileged_or_refuse(command_name):
+    """True when the caller may proceed; False after printing the refusal.
+
+    Test mode never escalates: exec'ing sudo from under a fake library
+    would run the real driver as root with a development environment.
+    """
+    if effective_euid() == 0:
+        return True
+    if is_test_mode():
+        print(json.dumps({"error": "not-privileged",
+                          "detail": "%s needs root; test mode never invokes sudo"
+                                    % command_name}))
+        return False
+    if os.environ.get("OMWATCH_RTX_FANS_NO_ESCALATE") == "1":
+        print(json.dumps({"error": "not-privileged",
+                          "detail": "%s needs root; escalation disabled by "
+                                    "OMWATCH_RTX_FANS_NO_ESCALATE" % command_name}))
+        return False
+    os.execvp("sudo", escalate_argv(sys.argv[1:]))
+    eprint("sudo -n failed")
+    print(json.dumps({"error": "not-privileged",
+                      "detail": "sudo -n refused; fan writes need root"}))
+    return False
+
+
+def parse_manual_targets(args):
+    """(--fan N --pct P) pairs, or one --pct for every fan. Bounded."""
+    if args.fan is not None or args.fan_pct:
+        pairs = []
+        if args.fan_pct:
+            if len(args.fan_pct) % 2 != 0:
+                return None, "--fan/--pct must come in pairs"
+            for i in range(0, len(args.fan_pct), 2):
+                pairs.append((args.fan_pct[i], args.fan_pct[i + 1]))
+        elif args.fan is not None and args.pct is not None:
+            pairs.append((args.fan, args.pct))
+        else:
+            return None, "--fan needs --pct"
+        targets = {}
+        for fan, pct in pairs:
+            if fan < 0:
+                return None, "fan index out of range"
+            if pct < PCT_FLOOR or pct > PCT_CEIL:
+                return None, "percent %d outside the %d-%d bounds" % (pct, PCT_FLOOR, PCT_CEIL)
+            targets[fan] = pct
+        return targets, None
+    if args.pct is None:
+        if getattr(args, "curve", False):
+            # The curve picks its own percent from the temperature; the
+            # per-fan values are seeded from the engaged band below.
+            return "all", None
+        return None, "need --pct or --fan/--pct pairs"
+    if args.pct < PCT_FLOOR or args.pct > PCT_CEIL:
+        return None, "percent %d outside the %d-%d bounds" % (args.pct, PCT_FLOOR, PCT_CEIL)
+    return "all", None
+
+
+def engage_state(nv, dev, identity, args, targets, fan_count):
+    """Shared engage path for manual and curve. Returns (state, error)."""
+    mode = "curve" if args.curve else "manual"
+    bands = curve_bands() if args.curve else ()
+    initial_pct = None
+    if args.curve:
+        verr = validate_bands(bands)
+        if verr is not None:
+            return None, verr
+        # The curve engages at the current temperature's band without
+        # waiting for a hysteresis crossing (the mod's "initial" apply).
+        rc, temp = nv.temperature(dev)
+        if rc == 0:
+            initial_pct = int(curve_pct(temp, bands))
+        else:
+            initial_pct = int(bands[0][1])
+    if targets == "all":
+        seed = args.pct if args.pct is not None else initial_pct
+        targets = {fan: seed for fan in range(fan_count)}
+
+    thermal_c = min(max(args.thermal, THERMAL_C_MIN), THERMAL_C_MAX)
+    ttl_s = min(max(int(args.ttl), 1), HARD_TTL_S_DEFAULT)
+    stale_s = min(max(int(args.stale), 1), STALE_S_MAX)
+    hb = args.heartbeat or heartbeat_default_path()
+    existing = read_state()
+    engaged_at = (existing or {}).get("engagedAt") or now()
+    state = {
+        "schema": 1,
+        "mode": mode,
+        "uuid": identity["uuid"],
+        "name": identity["name"],
+        "fans": {str(f): p for f, p in sorted(targets.items())},
+        "engagedAt": engaged_at,
+        "leaseEndsAt": now() + ttl_s,
+        "staleAfter": stale_s,
+        "thermalC": thermal_c,
+        "heartbeat": hb,
+        "testMode": is_test_mode(),
+    }
+    if args.curve:
+        state["curveBands"] = [list(b) for b in bands]
+        state["curveHysteresisC"] = CURVE_HYSTERESIS_C
+        state["curveResyncS"] = CURVE_RESYNC_S
+        state["curvePct"] = initial_pct
+        state["curveChangedAt"] = now() if initial_pct is not None else 0
+    # A live guard session continues across re-engages: carry its pids so
+    # cmd_manual skips forking a second guard that would fight this one.
+    for pid_key in ("guardPid", "tombPid"):
+        if (existing or {}).get(pid_key):
+            state[pid_key] = existing[pid_key]
+    return state, None
+
+
+def apply_targets(nv, dev, targets):
+    """Explicit policy flip then the speed writes. Returns error list."""
+    errors = []
+    for fan, pct in sorted(targets.items()):
+        rc = nv.set_policy(dev, fan, POLICY_MANUAL)
+        if rc != 0:
+            errors.append("fan%d policy: %s" % (fan, nv.error_string(rc)))
+            continue
+        rc = nv.set_speed(dev, fan, pct)
+        if rc != 0:
+            errors.append("fan%d speed: %s" % (fan, nv.error_string(rc)))
+    return errors
+
+
+def cmd_manual(args):
+    if not require_privileged_or_refuse("manual"):
+        return EXIT_REFUSED
+    nv = nvml_for_read()
+    if nv is None:
+        print(json.dumps({"error": "nvml-unavailable", "detail": "no NVML"}))
+        return EXIT_DEVICE
+    try:
+        dev, identity, err = resolve_device(nv, args.uuid)
+        if err is not None:
+            print(json.dumps({"error": "no-device", "detail": err}))
+            return EXIT_DEVICE
+        checks = preflight_checks(nv, args)
+        if not checks["ok"]:
+            # The fallback must be provable before any manual write: no
+            # proven way back to the driver, no manual mode.
+            print(json.dumps({"error": "fallback-unavailable",
+                              "detail": "; ".join(checks["problems"])}))
+            return EXIT_REFUSED
+        rc, fan_count = nv.num_fans(dev)
+        targets, terr = parse_manual_targets(args)
+        if terr is not None:
+            print(json.dumps({"error": "bad-args", "detail": terr}))
+            return EXIT_USAGE
+
+        state, serr = engage_state(nv, dev, identity, args, targets, fan_count)
+        if serr is not None:
+            print(json.dumps({"error": "bad-curve", "detail": serr}))
+            return EXIT_USAGE
+        expanded = {int(k): int(v) for k, v in state["fans"].items()}
+        for fan in expanded:
+            if fan >= fan_count:
+                print(json.dumps({"error": "bad-args",
+                                  "detail": "fan %d does not exist (%d fans)" % (fan, fan_count)}))
+                return EXIT_USAGE
+        thermal_c = state["thermalC"]
+        hb = state["heartbeat"]
+
+        # Touch the heartbeat before the guard exists, so a fresh guard
+        # never sees a stale heart on its first tick.
+        try:
+            import tempfile
+            fd, pending = tempfile.mkstemp(dir=os.path.dirname(hb), prefix=".rtx-heart-")
+            try:
+                if os.geteuid() == 0:
+                    os.fchown(fd, int(os.environ.get("SUDO_UID", "0")), -1)
+                os.replace(pending, hb)
+            finally:
+                os.close(fd)
+                unlink_quiet(pending)
+        except OSError as exc:
+            print(json.dumps({"error": "heartbeat-unwritable", "detail": str(exc)}))
+            return EXIT_APPLY
+
+        # Write first, apply second: a crash between the two leaves a state
+        # the guard will still revert on its first tick.
+        write_state(state)
+        errors = apply_targets(nv, dev, expanded)
+        if errors:
+            attempt = revert_to_driver(nv, state, "apply-failed", dev=dev)
+            detail = "; ".join(errors)
+            if not attempt.get("verified"):
+                detail += "; restore unverified, supervised state retained for retry"
+            print(json.dumps({"error": "apply-failed", "verified": attempt.get("verified", False),
+                              "detail": detail}))
+            return EXIT_APPLY
+
+        guard_pid = None
+        if not is_test_mode():
+            # One guard at a time: an already-running guard picks up the new
+            # state on its next tick; forking another would fight it.
+            existing_guard = None
+            previous = read_state() or {}
+            pid = int(previous.get("guardPid") or 0)
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    existing_guard = pid
+                except OSError:
+                    existing_guard = None
+            if existing_guard:
+                guard_pid = existing_guard
+            else:
+                guard_pid = spawn_guard(state)
+            if guard_pid is None:
+                # Override applied but unguarded: refuse to leave it held
+                # by nobody. Revert immediately; an unverified revert keeps
+                # the supervised state so the next attempt can retry.
+                attempt = revert_to_driver(nv, state, "guard-spawn-failed", dev=dev)
+                detail = ("override applied but the failsafe guard could not start; "
+                          "reverted to driver auto")
+                if not attempt.get("verified"):
+                    detail = ("override applied but the failsafe guard could not start; "
+                              "restore unverified, supervised state retained for retry")
+                print(json.dumps({"error": "guard-spawn-failed",
+                                  "verified": attempt.get("verified", False),
+                                  "detail": detail}))
+                return EXIT_APPLY
+
+        out = {
+            "ok": True,
+            "mode": state["mode"],
+            "gpu": identity,
+            "fans": state["fans"],
+            "leaseEndsAt": state["leaseEndsAt"],
+            "staleAfter": state["staleAfter"],
+            "thermalC": state["thermalC"],
+            "guardPid": guard_pid,
+            "testMode": state["testMode"],
+        }
+        if args.curve:
+            out["curve"] = {"bands": state["curveBands"],
+                            "hysteresisC": state["curveHysteresisC"],
+                            "resyncS": state["curveResyncS"],
+                            "startPct": state["curvePct"]}
+        print(json.dumps(out, sort_keys=True))
+        return EXIT_OK
+    finally:
+        nv.shutdown()
+
+
+def spawn_guard(state):
+    """Start a fresh interpreter so the guard never inherits NVML threads."""
+    import subprocess
+    try:
+        with open(os.path.join(rundir(), GUARD_LOG), 'ab') as log:
+            proc = subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), 'guard'],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    except OSError:
+        return None
+    deadline = now() + 3.0
+    while now() < deadline and proc.poll() is None:
+        current = read_state() or {}
+        if current.get('guardPid') == proc.pid and current.get('tombPid'):
+            return proc.pid
+        time.sleep(0.05)
+    return None
+
+
+def tombstone_main(guard_pid, initial_state):
+    """Child of the guard. If the guard dies without an ordered shutdown,
+    this process reverts to the driver, retrying until the readback
+    confirms AUTO. A state a successor guard has taken over is left alone."""
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    while True:
+        time.sleep(1.0)
+        if os.getppid() != guard_pid:
+            state = read_state()
+            if state is None:
+                os._exit(0)  # ordered shutdown already cleaned up
+            if int(state.get("guardPid") or 0) not in (0, guard_pid):
+                os._exit(0)  # a successor guard owns the lease now
+            nv = nvml_for_read()
+            if nv is None:
+                os._exit(4)
+            try:
+                original_engaged_at = (state or {}).get("engagedAt")
+                reverted = False
+                reengaged = False
+                attempts = 0
+                while True:
+                    rc, dev = nv.device_by_uuid(state.get("uuid", ""))
+                    res = revert_to_driver(nv, state, "guard-died",
+                                           dev=dev if rc == 0 else None,
+                                           attempts=attempts)
+                    if res.get("verified"):
+                        reverted = True
+                        break
+                    attempts += 1
+                    if attempts >= REVERT_RETRY_TICKS:
+                        break
+                    time.sleep(1.0)
+                    fresh = read_state()
+                    if fresh is None:
+                        os._exit(0)  # ordered shutdown already cleaned up
+                    if int(fresh.get("guardPid") or 0) not in (0, guard_pid):
+                        os._exit(0)  # successor guard took over
+                    if (fresh or {}).get("engagedAt") != original_engaged_at:
+                        state = fresh
+                        reengaged = True
+                        break
+                if reengaged:
+                    continue  # resume watching the (new) guard
+                if not reverted:
+                    os._exit(4)  # supervised state and evidence retained
+            finally:
+                nv.shutdown()
+            os._exit(0)
+
+
+def guard_main(state):
+    global nv_guard
+    signaled = {"term": False}
+
+    def on_term(*_):
+        signaled["term"] = True
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    guard_pid = os.getpid()
+    state["guardPid"] = guard_pid
+    # Keep the guard log bounded: one line per tick otherwise grows forever.
+    try:
+        log_path = os.path.join(rundir(), GUARD_LOG)
+        if os.path.getsize(log_path) > 131072:
+            with open(log_path, "w"):
+                pass
+    except OSError:
+        pass
+    try:
+        tomb_pid = os.fork()
+    except OSError:
+        tomb_pid = None
+    if tomb_pid == 0:
+        tombstone_main(guard_pid, state)
+    if not tomb_pid:
+        return EXIT_APPLY
+    nv_guard = nvml_for_read()
+    if nv_guard is None:
+        return EXIT_DEVICE
+    state["tombPid"] = tomb_pid
+    write_state(state)
+
+    mem = {}
+    log = lambda msg: print("[guard %d] %s" % (os.getpid(), msg), flush=True)  # noqa: E731
+    log("hold %s %s %s" % (state.get("mode"), state.get("uuid"), state.get("fans")))
+    while not signaled["term"]:
+        time.sleep(TICK_S)
+        current = read_state()
+        if current is None:
+            log("state gone; exiting")
+            return 0
+        state = current
+        result = guard_tick(nv_guard, state, mem)
+        patch = result.get("statePatch")
+        if patch:
+            fresh = read_state()
+            if fresh is not None:
+                fresh.update(patch)
+                write_state(fresh)
+                state = fresh
+        log("tick %s %s" % (result.get("reason"), result.get("actions")))
+        if result.get("done"):
+            if result.get("reason") in ("state-gone", "policy-restored-externally"):
+                # Already back on driver control; just clean the lease files.
+                unlink_quiet(state_path())
+                unlink_quiet(state.get("heartbeat") or "")
+                return 0
+            # Revert until the readback confirms AUTO. A transient failure
+            # keeps the lease and the evidence on disk and retries here.
+            original_engaged_at = (state or {}).get("engagedAt")
+            attempts = 0
+            resumed = False
+            while True:
+                rc, dev = nv_guard.device_by_uuid(state.get("uuid", ""))
+                attempt = revert_to_driver(nv_guard, state, result.get("reason"),
+                                           dev=dev if rc == 0 else None,
+                                           attempts=attempts)
+                if attempt.get("verified"):
+                    log("revert verified after %d attempt(s)" % (attempts + 1))
+                    return 0
+                attempts += 1
+                log("revert unverified (%d): %s" % (
+                    attempts, "; ".join(attempt.get("errors", []))))
+                if attempts >= REVERT_RETRY_TICKS:
+                    log("revert still unverified; supervised state and evidence retained")
+                    return 4
+                time.sleep(TICK_S)
+                fresh = read_state()
+                if fresh is None:
+                    log("state gone during revert retry; exiting")
+                    return 0
+                if (fresh or {}).get("engagedAt") != original_engaged_at:
+                    # Re-engaged mid-retry: stop reverting, resume the hold.
+                    state = fresh
+                    resumed = True
+                    break
+            if resumed:
+                continue
+    # Ordered or forced shutdown of the guard still means: driver takes back
+    # the fans. Losing the supervisor never leaves the override behind, and
+    # the revert is retried until the readback confirms AUTO.
+    attempts = 0
+    while True:
+        rc, dev = nv_guard.device_by_uuid(state.get("uuid", ""))
+        attempt = revert_to_driver(nv_guard, state, "terminated",
+                                   dev=dev if rc == 0 else None,
+                                   attempts=attempts)
+        if attempt.get("verified"):
+            return 0
+        attempts += 1
+        if attempts >= REVERT_RETRY_TICKS:
+            log("shutdown revert unverified; supervised state and evidence retained")
+            return 4
+        time.sleep(TICK_S)
+        fresh = read_state()
+        if fresh is None:
+            return 0
+        state = fresh
+
+
+nv_guard = None
+
+
+def cmd_guard(args):
+    global nv_guard
+    if not require_privileged_or_refuse("guard"):
+        return EXIT_REFUSED
+    state = read_state()
+    if state is None:
+        eprint("no guard state; nothing to hold")
+        return EXIT_USAGE
+    return guard_main(state)
+
+
+def cmd_auto(args):
+    if not require_privileged_or_refuse("auto"):
+        return EXIT_REFUSED
+    nv = nvml_for_read()
+    if nv is None:
+        print(json.dumps({"error": "nvml-unavailable", "detail": "no NVML"}))
+        return EXIT_DEVICE
+    try:
+        state = read_state()
+        # Order matters: drop the lease first so the guard and the
+        # tombstone see a finished session instead of reverting on their
+        # own clock while we restore here.
+        if state:
+            unlink_quiet(state_path())
+            for pid_key in ("guardPid", "tombPid"):
+                pid = state.get(pid_key)
+                if isinstance(pid, int) and pid > 0:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            deadline = now() + 2.0
+            for pid_key in ("guardPid", "tombPid"):
+                pid = state.get(pid_key)
+                if not (isinstance(pid, int) and pid > 0):
+                    continue
+                while now() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                        time.sleep(0.05)
+                    except OSError:
+                        break
+
+        dev, identity, err = resolve_device(nv, args.uuid)
+        if err is not None:
+            print(json.dumps({"error": "no-device", "detail": err}))
+            return EXIT_DEVICE
+        rc, fan_count = nv.num_fans(dev)
+        if rc != 0:
+            print(json.dumps({"error": "num-fans-failed", "detail": nv.error_string(rc)}))
+            return EXIT_DEVICE
+        fans = range(fan_count) if args.fan is None else [args.fan]
+        # Restore and verify; transient lookup or write trouble is retried
+        # here before giving up, and the evidence is kept either way.
+        verified = False
+        errors = []
+        attempts = 0
+        for attempt_no in range(5):
+            errors = restore_driver_control(nv, dev, fans)
+            if not errors:
+                verified = restore_verified(nv, dev, fans)
+                if verified:
+                    break
+                errors = ["policy readback did not confirm auto"]
+            attempts = attempt_no + 1
+            if attempts < 5:
+                time.sleep(0.5)
+        hb = (state or {}).get("heartbeat") or args.heartbeat or heartbeat_default_path()
+        write_revert_record("auto", errors, attempts=attempts, verified=verified)
+        if verified:
+            if hb:
+                unlink_quiet(hb)
+            print(json.dumps({"ok": True, "verified": True, "gpu": identity,
+                              "fans": list(fans)}, sort_keys=True))
+            return EXIT_OK
+        # Unverified: re-arm the lease so a later `auto` or tick retries, and
+        # leave the evidence in place.
+        if state:
+            write_state(state)
+        if hb:
+            unlink_quiet(hb)
+        print(json.dumps({"error": "restore-failed", "verified": False,
+                          "detail": "; ".join(errors) +
+                                    "; supervised state retained for retry"}))
+        return EXIT_APPLY
+    finally:
+        nv.shutdown()
+
+
+def cmd_tick(args):
+    """One guard decision cycle against the live state file.
+
+    The guard daemon runs this every second; the tests run it from the CLI
+    so the failsafe decisions are exercised end to end without a daemon.
+    Like the daemon, a revert decision is executed here, not just printed.
+    """
+    nv = nvml_for_read()
+    if nv is None:
+        print(json.dumps({"error": "nvml-unavailable"}))
+        return EXIT_DEVICE
+    try:
+        state = read_state()
+        result = guard_tick(nv, state, {})
+        if result.get("done") and state is not None:
+            if result.get("reason") in ("state-gone", "policy-restored-externally"):
+                unlink_quiet(state_path())
+                unlink_quiet(state.get("heartbeat") or "")
+                result["performed"] = "cleanup"
+            else:
+                rc, dev = nv.device_by_uuid(state.get("uuid", ""))
+                attempt = revert_to_driver(nv, state, result.get("reason"),
+                                           dev=dev if rc == 0 else None)
+                result["performed"] = "revert"
+                result["verified"] = attempt.get("verified", False)
+                result["revertErrors"] = attempt.get("errors", [])
+        print(json.dumps(result, sort_keys=True))
+        return EXIT_OK
+    finally:
+        nv.shutdown()
+
+
+# ---------------------------------------------------------------- argparse
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="omwatch-rtx-fans", add_help=True,
+                                description="RTX 3090 fan control through NVML")
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("status", help="read fans, policy and guard state (read-only)")
+    sp.add_argument("--json", action="store_true", help=argparse.SUPPRESS)  # always json
+    sp.add_argument("--uuid", default=None, help="pin the RTX 3090 by UUID")
+    sp.add_argument("--touch", action="store_true",
+                    help="refresh the UI heartbeat (manual hold)")
+    sp.add_argument("--no-touch", dest="touch", action="store_false")
+    sp.add_argument("--heartbeat", default=None, help="heartbeat path override")
+    sp.set_defaults(fn=cmd_status, touch=False)
+
+    sp = sub.add_parser("preflight", help="prove the manual path is available (read-only)")
+    sp.add_argument("--uuid", default=None)
+    sp.add_argument("--root-probe", action="store_true", help=argparse.SUPPRESS)
+    sp.set_defaults(fn=cmd_preflight)
+
+    sp = sub.add_parser("manual", help="bounded manual override, held by the guard")
+    sp.add_argument("--pct", type=int, default=None, help="percent for every fan")
+    sp.add_argument("--fan", type=int, default=None)
+    sp.add_argument("--fan-pct", type=int, nargs="+", default=None,
+                    help="fan percent fan percent ...")
+    sp.add_argument("--curve", action="store_true",
+                    help="run the original fan_curve.py temperature bands "
+                         "instead of a fixed percent (opt-in)")
+    sp.add_argument("--uuid", default=None)
+    sp.add_argument("--ttl", type=int, default=HARD_TTL_S_DEFAULT)
+    sp.add_argument("--stale", type=int, default=STALE_S_DEFAULT)
+    sp.add_argument("--thermal", type=int, default=THERMAL_C_DEFAULT)
+    sp.add_argument("--heartbeat", default=None, help="heartbeat path override")
+    sp.set_defaults(fn=cmd_manual)
+
+    sp = sub.add_parser("auto", help="restore driver control and stop the guard")
+    sp.add_argument("--uuid", default=None)
+    sp.add_argument("--fan", type=int, default=None)
+    sp.add_argument("--heartbeat", default=None, help="heartbeat path override")
+    sp.set_defaults(fn=cmd_auto)
+
+    sp = sub.add_parser("guard", help=argparse.SUPPRESS)
+    sp.set_defaults(fn=cmd_guard)
+
+    sp = sub.add_parser("tick", help=argparse.SUPPRESS)
+    sp.set_defaults(fn=cmd_tick)
+    return p
+
+
+def main(argv):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if os.geteuid() == 0 and (getattr(args, "heartbeat", None) or any(
+            key.startswith("OMWATCH_RTX_FANS_") for key in os.environ)):
+        parser.error("root does not accept environment or heartbeat overrides")
+    if not getattr(args, "fn", None):
+        parser.print_help(sys.stderr)
+        return EXIT_USAGE
+    if getattr(args, "root_probe", False):
+        return cmd_preflight_root_probe(args)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

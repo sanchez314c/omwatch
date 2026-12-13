@@ -1,26 +1,49 @@
 import QtQuick
 import Quickshell.Io
 import "../Model.js" as Model
+import "../TempModel.js" as TempModel
 
-// Temperatures from three sources, merged into one reading per sweep:
+// Temperatures from five sources, merged into one reading per sweep:
 //
 //   lm_sensors — `sensors -j` chips (the original source, every tick)
 //   NVIDIA     — `nvidia-smi --query-gpu=name,temperature.gpu,fan.speed`
 //                (the driver's GPUs; every tick)
-//   Areca      — `arcctl` "hw info" over sudo (the RAID controller's
-//                hardware monitor; every 10 sweeps, it is a slow CLI)
+//   Areca      — `arcctl` "hw info" via the omwatch-areca-hw wrapper (the
+//                RAID controller's hardware monitor; every 10 sweeps, it
+//                is a slow CLI)
+//   K80 pair   — the cached CSV the GPU sampler's omwatch-k80 helper
+//                already refreshes (/run/user/1000/omwatch-k80.cache,
+//                read every 5 sweeps). This widget NEVER launches the
+//                helper: GpuSampler owns the poll, and a second launcher
+//                would double the sudo spawns behind it. The cache's
+//                mtime rides on line one; once nothing refreshes it
+//                (GPU widget hidden, stack down, sleep) the K80 group
+//                drops instead of showing dead values as current.
+//   Drives     — omwatch-drive-temps (SMART temperatures for the SATA and
+//                Areca-passthrough disks; every 10 sweeps, phased a
+//                half-cycle off the Areca sweep so the two root helpers
+//                never start together). It answers with only drives that
+//                really reported, so the group is exactly what exists.
 //
-// Every command runs under `timeout` so a hanging sensor bus or driver
-// can't stall the tick. A source that stops producing readable output keeps
-// its last good group on screen for three failures, then drops out of the
-// merge; the lm_sensors source additionally keeps uBTEMP's available/reason/
-// retry behavior for the panel's "no sensors" explanation.
+// Every external command runs under `timeout` so a hanging sensor bus,
+// driver or disk cannot stall the tick. Each source counts failures on
+// its own clock: three consecutive failures drop that source's last good
+// group from the merge, and the retry clock then doubles per further drop
+// (30 sweeps → 600 cap, TempModel.nextBackoffSweeps) instead of respawning
+// a dead source every sweep. A success resets both the counter and the
+// escalation. Before the drop, the last good group stays on screen for at
+// most those three ticks — never silently forever. Sources are fully
+// independent: one in backoff never starves the others (an earlier
+// revision gated the whole sweep behind `sensors`' retry clock, freezing
+// every source with it).
 //
 // Like `sensors`, nvidia-smi's 126/127 exit codes mean "not installed" —
-// but unlike lm_sensors, these sources only affect their own group, so a
-// missing one is absorbed by the failure counter rather than disabling the
-// whole metric. arcctl is judged by its output alone: its CLI exits nonzero
-// (255) on success, so the exit code says nothing.
+// but these sources only affect their own group, so a missing one is
+// absorbed by its own failure counter rather than disabling the metric.
+// arcctl is judged by its output alone: its CLI exits nonzero (255) on
+// success, so the exit code says nothing. The lm_sensors source keeps
+// uBTEMP's available/reason behavior for the panel's "no sensors"
+// explanation; the other sources live and die inside their groups.
 Item {
   id: root
 
@@ -34,16 +57,29 @@ Item {
   property string reason: ""
 
   property var history: []
+  // The lm_sensors source's retry clock, in sweeps (also the gauge for the
+  // panel's "no sensors" state — the only source with one).
   property int retryIn: 0
   property int failures: 0
 
   // Last good group per source, plus the consecutive-failure counts that
-  // decide when a group drops out of the merge.
+  // decide when a group drops out of the merge, the drop counts that
+  // escalate each retry clock, and the clocks themselves.
   property var sensorsGroups: null
   property var nvidiaGroup: null
   property var arecaGroup: null
+  property var k80Group: null
+  property var driveGroup: null
   property int nvidiaFailures: 0
   property int arecaFailures: 0
+  property int driveFailures: 0
+  property int sensorsDrops: 0
+  property int nvidiaDrops: 0
+  property int arecaDrops: 0
+  property int driveDrops: 0
+  property int nvidiaRetryIn: 0
+  property int arecaRetryIn: 0
+  property int driveRetryIn: 0
 
   property int sweeps: 0
   property real lastHistoryAt: 0
@@ -57,6 +93,14 @@ Item {
     failures = 0
     nvidiaFailures = 0
     arecaFailures = 0
+    driveFailures = 0
+    sensorsDrops = 0
+    nvidiaDrops = 0
+    arecaDrops = 0
+    driveDrops = 0
+    nvidiaRetryIn = 0
+    arecaRetryIn = 0
+    driveRetryIn = 0
     sample()
   }
 
@@ -67,6 +111,8 @@ Item {
     sensorsGroups = null
     nvidiaGroup = null
     arecaGroup = null
+    k80Group = null
+    driveGroup = null
   }
 
   function forceSample() {
@@ -74,36 +120,70 @@ Item {
   }
 
   function sample() {
+    sweeps++
+    // One gate per source: a source in backoff just counts its clock down
+    // and launches nothing, and never holds the others back.
     if (retryIn > 0) {
       retryIn--
-      return
-    }
-    sweeps++
-    if (!sensorsProc.running) {
+    } else if (!sensorsProc.running) {
       sensorsStarted = false
       sensorsProc.running = true
     }
-    if (!nvidiaProc.running) {
+    if (nvidiaRetryIn > 0) {
+      nvidiaRetryIn--
+    } else if (!nvidiaProc.running) {
       nvidiaStarted = false
       nvidiaParsed = false
       nvidiaProc.running = true
     }
-    if (sweeps % 10 === 1 && !arcctlProc.running) {
+    if (arecaRetryIn > 0) {
+      arecaRetryIn--
+    } else if (sweeps % 10 === 1 && !arcctlProc.running) {
       arcStarted = false
       arcParsed = false
       arcctlProc.running = true
+    }
+    // Drives: the same slow clock as Areca, started a half-cycle later so
+    // the two sudo helpers never launch on the same sweep. Sweep 1 is
+    // exempt so the first paint has drive temps without a wait.
+    if (driveRetryIn > 0) {
+      driveRetryIn--
+    } else if ((sweeps === 1 || sweeps % 10 === 6) && !driveProc.running) {
+      driveStarted = false
+      driveParsed = false
+      driveProc.running = true
+    }
+    // The cache read is a stat+cat of a file the GPU sampler keeps fresh;
+    // its cadence (10 s) matches the refresh, so more often buys nothing.
+    if (sweeps % 5 === 1 && !k80Proc.running) {
+      k80Started = false
+      k80Proc.running = true
     }
     // Fan duty and mode from the kernel, not from `sensors` (see
     // Model.applyHwmonPwm for why). One fixed shell command, no variables.
     if (!pwmProc.running) pwmProc.running = true
   }
 
+  // The shared failure rule for the optional sources: keep the last good
+  // group on screen for three consecutive failures, then drop it from the
+  // merge and start the exponential retry clock (reset by the next
+  // success). Called with the source's property names.
+  function noteSourceFailure(failProp, dropProp, retryProp, groupProp) {
+    root[failProp] = root[failProp] + 1
+    if (root[failProp] < 3) return
+    root[groupProp] = null
+    var drops = root[dropProp] + 1
+    root[dropProp] = drops
+    root[retryProp] = TempModel.nextBackoffSweeps(drops)
+  }
+
   // The merged reading is republished whenever any source lands — within a
-  // sweep that is one coherent composition of all three. History pushes are
-  // throttled to one per sweep window so three sources don't add three
+  // sweep that is one coherent composition of all of them. History pushes
+  // are throttled to one per sweep window so five sources don't add five
   // points for one interval.
   function publish() {
-    var merged = Model.mergeGroups(sensorsGroups, nvidiaGroup, arecaGroup)
+    var merged = TempModel.mergeTempGroups(
+      sensorsGroups, nvidiaGroup, arecaGroup, k80Group, driveGroup)
     reading = { groups: merged }
 
     var now = Date.now()
@@ -127,12 +207,14 @@ Item {
   }
 
   function ingest(raw) {
-    var groups = Model.applyHwmonPwm(Model.parseSensorsJson(raw), hwmonPwm)
+    var parsed = Model.parseSensorsJson(raw)
+    var groups = parsed === null ? null : Model.applyHwmonPwm(parsed, hwmonPwm)
     if (groups && groups.length > 0) {
       failures = 0
+      sensorsDrops = 0
       available = true
       reason = ""
-      sensorsParsed = Model.parseSensorsJson(raw)
+      sensorsParsed = parsed
       refreshSensorsGroups()
       publish()
     } else {
@@ -147,7 +229,7 @@ Item {
       if (failures >= 3) {
         available = false
         reason = "noSensors"
-        retryIn = 300 // sweeps, not seconds: ~10 min at 2s
+        retryIn = TempModel.nextBackoffSweeps(++sensorsDrops) // sweeps
         sensorsGroups = null
         sensorsParsed = null
       }
@@ -160,6 +242,9 @@ Item {
   property bool nvidiaParsed: false
   property bool arcStarted: false
   property bool arcParsed: false
+  property bool driveStarted: false
+  property bool driveParsed: false
+  property bool k80Started: false
 
   Timer {
     id: tick
@@ -181,7 +266,9 @@ Item {
       if (exitCode === 126 || exitCode === 127) {
         root.available = false
         root.reason = "noSensors"
-        root.retryIn = 300
+        var drops = root.sensorsDrops + 1
+        root.sensorsDrops = drops
+        root.retryIn = TempModel.nextBackoffSweeps(drops)
         root.sensorsGroups = null
         root.publish()
       }
@@ -201,6 +288,7 @@ Item {
         root.nvidiaParsed = group !== null
         if (group !== null) {
           root.nvidiaFailures = 0
+          root.nvidiaDrops = 0
           root.nvidiaGroup = group
           root.publish()
         }
@@ -210,8 +298,7 @@ Item {
       // Counted here, once per run, whether nvidia-smi exited nonzero or
       // handed back output the parser could not read.
       if (!root.nvidiaStarted || root.nvidiaParsed) return
-      root.nvidiaFailures++
-      if (root.nvidiaFailures >= 3) root.nvidiaGroup = null
+      root.noteSourceFailure("nvidiaFailures", "nvidiaDrops", "nvidiaRetryIn", "nvidiaGroup")
       root.publish()
     }
   }
@@ -231,6 +318,7 @@ Item {
         root.arcParsed = group !== null
         if (group !== null) {
           root.arecaFailures = 0
+          root.arecaDrops = 0
           root.arecaGroup = group
           root.publish()
         }
@@ -238,9 +326,56 @@ Item {
     }
     onExited: function(exitCode, exitStatus) {
       if (!root.arcStarted || root.arcParsed) return
-      root.arecaFailures++
-      if (root.arecaFailures >= 3) root.arecaGroup = null
+      root.noteSourceFailure("arecaFailures", "arecaDrops", "arecaRetryIn", "arecaGroup")
       root.publish()
+    }
+  }
+
+  Process {
+    id: driveProc
+    // SMART temperatures for the SATA and Areca-passthrough disks, one
+    // root helper run per poll; it self-escalates once, never spins up a
+    // standby drive, and only prints drives that really reported.
+    command: ["timeout", "25", "/home/user/.local/bin/omwatch-drive-temps"]
+    onStarted: root.driveStarted = true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.driveStarted) return
+        var group = TempModel.parseDriveTempsJson(text)
+        root.driveParsed = group !== null
+        if (group !== null) {
+          root.driveFailures = 0
+          root.driveDrops = 0
+          root.driveGroup = group
+          root.publish()
+        }
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (!root.driveStarted || root.driveParsed) return
+      root.noteSourceFailure("driveFailures", "driveDrops", "driveRetryIn", "driveGroup")
+      root.publish()
+    }
+  }
+
+  Process {
+    id: k80Proc
+    // Read-only peek at the GPU sampler's cache: the mtime (epoch seconds)
+    // on line one, the two dies' CSV below. Nothing here launches
+    // omwatch-k80 — the K80s' sudo/namespace work belongs to GpuSampler's
+    // 10 s poll, and a stale cache simply means nobody is refreshing it.
+    command: ["sh", "-c",
+      "stat -c %Y /run/user/1000/omwatch-k80.cache 2>/dev/null; " +
+      "cat /run/user/1000/omwatch-k80.cache 2>/dev/null"]
+    onStarted: root.k80Started = true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.k80Started) return
+        root.k80Group = TempModel.parseK80CacheCsv(text, Date.now())
+        root.publish()
+      }
     }
   }
 

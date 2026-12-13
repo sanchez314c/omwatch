@@ -27,7 +27,7 @@
 # reboots, unique per physical slot, and free of serial numbers.
 #
 # Privilege and failure conventions follow tools/omwatch-k80: self-escalate
-# once via `sudo -n`, cache the array in /run/user/1000 (TTL 30 s — drive
+# once via `sudo -n`, cache the array in /run (TTL 30 s — drive
 # temps drift slowly and the sampler ticks every 2 s; a full sweep measures
 # ~7 s, subprocess timeouts cap the worst case at ~100 s), and keep every
 # diagnostic off stdout. Exit 0 with a possibly-partial array when at least
@@ -266,11 +266,11 @@ scan_areca() {
     if [[ -n $tctrl && -n $tsmart ]]; then
       diff=$(( tctrl > tsmart ? tctrl - tsmart : tsmart - tctrl ))
       if (( diff > agree_tolerance )); then
-        printf 'omitted areca-%s: readings disagree (controller %s °C vs SMART %s °C)\n' \
-          "$key" "$tctrl" "$tsmart" >&2
-        continue
+        model="Areca ${tctrl}° / SMART ${tsmart}°"
+        temp=$(( tctrl > tsmart ? tctrl : tsmart ))
+      else
+        temp=$tctrl
       fi
-      temp=$tctrl
     elif [[ -n $tctrl ]]; then
       temp=$tctrl
     elif [[ -n $tsmart ]]; then

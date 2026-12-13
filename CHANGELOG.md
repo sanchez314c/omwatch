@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Split temperatures and fan controls by device. Show both K80 dies from the existing cache, isolate source failures and retain conflicting drive readings with the higher temperature selected.
+- Add RTX 3090 per-channel RPM, linked and independent control, temperature curve and supervised return to NVIDIA Auto.
+
 - Check Areca drive temperatures against SMART attribute 194 and identify disks by enclosure and slot. Read SATA SSDs without waking standby drives.
 
 - Restore the original IT8686 fan output before switching back to Auto, including after repeated adjustments and full speed. Leave other controllers on their native Auto paths.

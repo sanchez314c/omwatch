@@ -689,19 +689,35 @@ test("display names map known chips and fall back to the raw id", () => {
 
 test("fan names: user overrides keyed by chip and label, invalid files ignored", () => {
   const names = M.parseFanNames(JSON.stringify({
-    "it8686_2005080b-isa-0a40:fan3": "K80 blower",
+    "it8686_2005080b-isa-0a40:fan1": "CPU cooler (other)",
+    "it8686_2005080b-isa-0a40:fan2": "Crucial 1TB NVMe",
+    "it8686_2005080b-isa-0a40:fan3": "Case hub (rear RPM + 3 front)",
+    "it8686_2005080b-isa-0a40:fan5": "CPU cooler (rear)",
+    "it8792_2005080b-isa-0a60:fan1": "Tesla K80 Nidec",
     "x:fan1": "",
     "y:fan2": 42,
     "z:fan9": "Pump"
   }))
-  assert.deepEqual(names, { "it8686_2005080b-isa-0a40:fan3": "K80 blower", "z:fan9": "Pump" })
+  assert.deepEqual(names, {
+    "it8686_2005080b-isa-0a40:fan1": "CPU cooler (other)",
+    "it8686_2005080b-isa-0a40:fan2": "Crucial 1TB NVMe",
+    "it8686_2005080b-isa-0a40:fan3": "Case hub (rear RPM + 3 front)",
+    "it8686_2005080b-isa-0a40:fan5": "CPU cooler (rear)",
+    "it8792_2005080b-isa-0a60:fan1": "Tesla K80 Nidec",
+    "z:fan9": "Pump"
+  })
   assert.deepEqual(M.parseFanNames("not json"), {})
   assert.deepEqual(M.parseFanNames("[1,2]"), {})
   assert.deepEqual(M.parseFanNames(""), {})
   assert.deepEqual(M.parseFanNames(null), {})
   const chip = "it8686_2005080b-isa-0a40"
-  assert.equal(M.fanTitle(chip, "fan3", names), "K80 blower")
-  assert.equal(M.fanTitle(chip, "fan1", names), "Fan 1")
+  assert.equal(M.fanTitle(chip, "fan1", names), "CPU cooler (other)")
+  assert.equal(M.fanTitle(chip, "fan2", names), "Crucial 1TB NVMe")
+  assert.equal(M.fanTitle(chip, "fan3", names), "Case hub (rear RPM + 3 front)")
+  assert.equal(M.fanTitle(chip, "fan5", names), "CPU cooler (rear)")
+  assert.equal(M.fanTitle("it8792_2005080b-isa-0a60", "fan1", names), "Tesla K80 Nidec")
+  // A channel with no override stays generic.
+  assert.equal(M.fanTitle(chip, "fan4", names), "Fan 4")
   assert.equal(M.fanTitle(chip, "fan1", {}), "Fan 1")
   assert.equal(M.fanTitle(chip, "fan1", null), "Fan 1")
   // An override on another chip never leaks into this one.
