@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- The GPU widget also shows the two Tesla K80 dies, which report only through
+  the legacy 470 userspace and are invisible to `nvidia-smi` and
+  `/sys/class/drm`. A new root helper `tools/omwatch-k80` (Master Control
+  installs it to `~/.local/bin/omwatch-k80`) self-escalates, runs the
+  namespace launcher's nvidia-smi query under `timeout`, and caches the CSV
+  in `/run/user/1000` for 5 s so sampler ticks cost at most one launch;
+  any failure prints nothing, clears the cache, and exits 1.
+- `GpuSampler` reads that helper on its own clock (`timeout 6` + `sudo -n`),
+  parses the rows with the existing `parseNvidiaSmi`, tags them
+  vendor "k80 · 470", and merges them between the nvidia and sysfs sources.
+  A failing helper retries every 30 sweeps and must not hide the 3090.
+- The GPU panel adds a dimmed "K80 pair: 470 stack down" row whenever the
+  helper reports failure, so a down stack is explained rather than silently
+  missing.
+
 ## 0.2.0 — 2026-12-12
 
 Full temperature and fan coverage, with fan control.

@@ -985,6 +985,21 @@ Panel {
           }
         }
       }
+
+      // The K80 pair reports through the omwatch-k80 helper; when its 470
+      // stack is down (usually after a reboot) the sampler keeps the 3090
+      // but has no K80 rows to show, so say why instead of letting two
+      // cards vanish silently.
+      Text {
+        visible: root.sampler.k80Down === true
+        width: parent ? parent.width : 0
+        textFormat: Text.PlainText
+        text: "K80 pair: 470 stack down"
+        color: root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.italic: true
+      }
     }
   }
 

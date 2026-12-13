@@ -7,6 +7,9 @@ import "../Model.js" as Model
 //   NVIDIA — `nvidia-smi --query-gpu=… --format=csv,noheader,nounits`
 //            (utilization, VRAM, temperature, power), uBSYS's source,
 //            extended to every GPU rather than the first.
+//   Tesla K80 pair — the two dies on the legacy 470 stack, which stock
+//            nvidia-smi here cannot see; read through the sudo helper
+//            omwatch-k80, whose cached CSV has the same shape as above.
 //   AMD and other sysfs-exposing cards — /sys/class/drm/card*/device
 //            (gpu_busy_percent, mem_info_vram_used/total) plus the card's
 //            hwmon (temp1_input, power1_average).
@@ -34,9 +37,13 @@ Item {
   property var nvidiaGpus: []
   property var sysfsGpus: []
   property var amdCards: []
+  property var k80Gpus: []
+  property bool k80Down: false
+  property int k80RetryIn: 0
   property bool nvidiaMissing: false
   property bool nvidiaBroken: false
   property int nvidiaRetryIn: 0
+  property real lastK80At: 0
   property int sweeps: 0
   property real lastPublishAt: 0
 
@@ -46,6 +53,7 @@ Item {
   function activate() {
     sweeps = 0
     nvidiaRetryIn = 0
+    k80RetryIn = 0
     discoverCards()
     sample()
     prime.restart()
@@ -55,6 +63,9 @@ Item {
     prime.stop()
     nvidiaGpus = []
     sysfsGpus = []
+    k80Gpus = []
+    k80Down = false
+    k80RetryIn = 0
     history = []
     available = false
     reason = ""
@@ -72,6 +83,14 @@ Item {
     else if (!smiProc.running) {
       smiStarted = false
       smiProc.running = true
+    }
+    if (k80RetryIn > 0) k80RetryIn--
+    else if (!k80Proc.running && Date.now() - lastK80At >= 10000) {
+      // K80 stats move slowly; one sudo helper run per 10 s instead of per
+      // sweep keeps the auth log quiet and the bar snappy.
+      lastK80At = Date.now()
+      k80Started = false
+      k80Proc.running = true
     }
     if (amdCards.length > 0 && !catProc.running) {
       catPlan = Model.buildAmdCatPlan(amdCards)
@@ -93,10 +112,11 @@ Item {
   // executable; anything else nonzero — it started but could not report
   // (usually "no devices"). Both keep whatever the sysfs side still finds.
   property bool smiStarted: false
+  property bool k80Started: false
   property var catPlan: ({ argv: [], slots: [] })
 
   function publish() {
-    var gpus = nvidiaGpus.concat(sysfsGpus)
+    var gpus = nvidiaGpus.concat(k80Gpus).concat(sysfsGpus)
     reading = { gpus: gpus }
     if (gpus.length > 0) {
       available = true
@@ -173,6 +193,41 @@ Item {
         root.nvidiaBroken = true
         root.nvidiaGpus = []
         root.nvidiaRetryIn = 30
+        root.publish()
+      }
+    }
+  }
+
+  // The K80 pair's CSV arrives through omwatch-k80, which already did the
+  // root and caching work, so this process only reads the helper's output.
+  // There is no "not installed" branch: the helper's presence is a deploy
+  // fact, and a down stack (reboot into a state where 470 cannot start,
+  // launcher gone, timeout) just retries quietly on the slow clock.
+  Process {
+    id: k80Proc
+    command: ["timeout", "6", "sudo", "-n", "/home/user/.local/bin/omwatch-k80"]
+    onStarted: root.k80Started = true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.k80Started) return
+        var gpus = Model.parseNvidiaSmi(text)
+        if (gpus.length > 0) {
+          for (var i = 0; i < gpus.length; i++) gpus[i].vendor = "k80 · 470"
+          root.k80Down = false
+          root.k80RetryIn = 0
+          root.k80Gpus = gpus
+        } else {
+          root.k80Gpus = []
+        }
+        root.publish()
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode !== 0 && root.k80Started) {
+        root.k80Down = true
+        root.k80Gpus = []
+        root.k80RetryIn = 30 // sweeps, not seconds: ~1 min at 2s
         root.publish()
       }
     }

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# omwatch-k80: the omwatch GPU sampler's read channel for the Tesla K80 pair.
+#
+# The two dies report only through the legacy 470 userspace, reachable via
+# the namespace launcher, which needs root and takes ~0.3-1 s per run. This
+# helper self-escalates once, caches the CSV in /run/user/1000 for 5 s so
+# back-to-back sampler ticks cost at most one namespace launch, and on any
+# failure prints nothing and exits 1 (the sampler reads that as "K80 stack
+# down" and retries on a slow clock).
+set -uo pipefail
+
+[ "$(id -u)" = 0 ] || exec sudo -n "$0" "$@"
+
+cache=/run/user/1000/omwatch-k80.cache
+launcher=${OMWATCH_K80_LAUNCHER:-/home/user/Agent-Work/Research/K80-Unlock/tools/k80-470-run.sh}
+
+# A cache younger than 5 s is served as-is; the sampler ticks every 2 s.
+if [ -f "$cache" ]; then
+  now=$(date +%s)
+  mtime=$(stat -c %Y "$cache" 2>/dev/null || echo 0)
+  age=$(( now - mtime ))
+  if [ "$age" -lt 5 ]; then
+    cat "$cache"
+    exit 0
+  fi
+fi
+
+# Refresh: land the launcher's stdout on a temp file in the same directory,
+# then move it over the cache so readers never see a half-written file.
+tmp="$cache.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+
+if ! timeout 8 "$launcher" nvidia-smi \
+      --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw \
+      --format=csv,noheader,nounits > "$tmp" || [ ! -s "$tmp" ]; then
+  # Stack down after a reboot, launcher missing, timeout, or no dies
+  # visible: nothing on stdout, no cache left behind.
+  rm -f "$cache"
+  exit 1
+fi
+
+mv "$tmp" "$cache"
+cat "$cache"
