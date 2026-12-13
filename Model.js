@@ -528,6 +528,29 @@ function displayLabel(label) {
   return f ? "Fan " + f[1] : label
 }
 
+// A fan's title: the user's own name for the channel when one is set in
+// ~/.config/omwatch/fan-names.json (keys `"<chip id>:<fan label>"`), else
+// the generic "Fan N". Bad or missing files give no overrides.
+function parseFanNames(raw) {
+  try {
+    var data = JSON.parse(String(raw || ""))
+    if (!data || typeof data !== "object" || Array.isArray(data)) return {}
+    var out = {}
+    for (var k in data) {
+      if (data.hasOwnProperty(k) && typeof data[k] === "string" && data[k] !== "") out[k] = data[k]
+    }
+    return out
+  } catch (e) {
+    return {}
+  }
+}
+
+function fanTitle(chip, label, names) {
+  var key = String(chip) + ":" + String(label)
+  if (names && names.hasOwnProperty(key)) return names[key]
+  return displayLabel(label)
+}
+
 // `sensors -j` output → chips with their temperature features, grouped and
 // ordered the way uBTEMP grouped them (CPU, GPU, NVMe/SSD, HDD, other).
 // Readings outside -50..150°C and thresholds outside 0..150°C (some nvme
@@ -950,6 +973,8 @@ if (typeof module !== "undefined") {
     hwmonName: hwmonName,
     displayName: displayName,
     displayLabel: displayLabel,
+    parseFanNames: parseFanNames,
+    fanTitle: fanTitle,
     parseNvidiaTemp: parseNvidiaTemp,
     parseArecaHw: parseArecaHw,
     mergeGroups: mergeGroups,

@@ -687,6 +687,28 @@ test("display names map known chips and fall back to the raw id", () => {
   assert.equal(M.displayName(null), "")
 })
 
+test("fan names: user overrides keyed by chip and label, invalid files ignored", () => {
+  const names = M.parseFanNames(JSON.stringify({
+    "it8686_2005080b-isa-0a40:fan3": "K80 blower",
+    "x:fan1": "",
+    "y:fan2": 42,
+    "z:fan9": "Pump"
+  }))
+  assert.deepEqual(names, { "it8686_2005080b-isa-0a40:fan3": "K80 blower", "z:fan9": "Pump" })
+  assert.deepEqual(M.parseFanNames("not json"), {})
+  assert.deepEqual(M.parseFanNames("[1,2]"), {})
+  assert.deepEqual(M.parseFanNames(""), {})
+  assert.deepEqual(M.parseFanNames(null), {})
+  const chip = "it8686_2005080b-isa-0a40"
+  assert.equal(M.fanTitle(chip, "fan3", names), "K80 blower")
+  assert.equal(M.fanTitle(chip, "fan1", names), "Fan 1")
+  assert.equal(M.fanTitle(chip, "fan1", {}), "Fan 1")
+  assert.equal(M.fanTitle(chip, "fan1", null), "Fan 1")
+  // An override on another chip never leaks into this one.
+  assert.equal(M.fanTitle("it8792_2005080b-isa-0a60", "fan3", names), "Fan 3")
+  assert.equal(M.fanTitle("amdgpu-pci-6500", "fan1", { "amdgpu-pci-6500:fan1": "RX 580 fan" }), "RX 580 fan")
+})
+
 // -------------------------------------------------------------- formatting
 
 test("byte formatting follows the unit ladder and drops decimals over 100", () => {

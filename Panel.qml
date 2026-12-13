@@ -105,6 +105,19 @@ Panel {
   readonly property string fanctlPath: "/home/user/.local/bin/omwatch-fanctl"
   property bool fanctlInstalled: false
 
+  // The user's names for fan channels, re-read whenever the file changes.
+  readonly property string fanNamesPath: Quickshell.env("HOME") + "/.config/omwatch/fan-names.json"
+  property var fanNames: ({})
+
+  FileView {
+    id: fanNamesFile
+    path: root.fanNamesPath
+    printErrors: false
+    watchChanges: true
+    onLoaded: root.fanNames = Model.parseFanNames(fanNamesFile.text())
+    onLoadFailed: root.fanNames = ({})
+  }
+
   FileView {
     path: root.fanctlPath
     printErrors: false
@@ -698,7 +711,7 @@ Panel {
         // Which fan this row drives, then the driver's word from the fresh
         // pwmN_enable readback: a chip with several channels is otherwise
         // a stack of identical sliders.
-        text: Model.displayLabel(fanRow.identity.label) + "   " + strings.t(fanRow.manual ? "panel.fanManual" : "panel.fanAuto")
+        text: Model.fanTitle(fanRow.chip, fanRow.identity.label, root.fanNames) + "   " + strings.t(fanRow.manual ? "panel.fanManual" : "panel.fanAuto")
         color: root.mutedColor
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
@@ -1096,7 +1109,7 @@ Panel {
               id: fanInfoRow
               required property var modelData
               readonly property var fan: root.tempFanFor(chipGroup.chip, modelData.label) || modelData
-              label: Model.displayLabel(modelData.label)
+              label: Model.fanTitle(chipGroup.chip, modelData.label, root.fanNames)
               value: root.fanValueText(fan)
             }
           }
