@@ -93,6 +93,9 @@ Item {
       arcParsed = false
       arcctlProc.running = true
     }
+    // Fan duty and mode from the kernel, not from `sensors` (see
+    // Model.applyHwmonPwm for why). One fixed shell command, no variables.
+    if (!pwmProc.running) pwmProc.running = true
   }
 
   // The merged reading is republished whenever any source lands — within a
@@ -114,13 +117,23 @@ Item {
     history = next
   }
 
+  // Last good groups as `sensors` gave them; the hwmon pwm table is applied
+  // at publish so a fresh duty read shows without waiting for `sensors`.
+  property var sensorsParsed: null
+  property string hwmonPwm: ""
+
+  function refreshSensorsGroups() {
+    sensorsGroups = sensorsParsed === null ? null : Model.applyHwmonPwm(sensorsParsed, hwmonPwm)
+  }
+
   function ingest(raw) {
-    var groups = Model.parseSensorsJson(raw)
+    var groups = Model.applyHwmonPwm(Model.parseSensorsJson(raw), hwmonPwm)
     if (groups && groups.length > 0) {
       failures = 0
       available = true
       reason = ""
-      sensorsGroups = groups
+      sensorsParsed = Model.parseSensorsJson(raw)
+      refreshSensorsGroups()
       publish()
     } else {
       // Unparseable or sensorless output: keep the last good groups on
@@ -136,6 +149,7 @@ Item {
         reason = "noSensors"
         retryIn = 300 // sweeps, not seconds: ~10 min at 2s
         sensorsGroups = null
+        sensorsParsed = null
       }
       publish()
     }
@@ -227,6 +241,23 @@ Item {
       root.arecaFailures++
       if (root.arecaFailures >= 3) root.arecaGroup = null
       root.publish()
+    }
+  }
+
+  Process {
+    id: pwmProc
+    // Fixed command, nothing interpolated: every pwm file under hwmon with
+    // its chip name, raw value and enable mode, one per line.
+    command: ["sh", "-c",
+      "for f in /sys/class/hwmon/hwmon*/pwm[0-9]*; do case \"$f\" in *_*) continue ;; esac; " +
+      "echo \"$(cat \"${f%pwm*}name\") $(basename \"$f\") $(cat \"$f\") $(cat \"${f}_enable\" 2>/dev/null)\"; done"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.hwmonPwm = text
+        root.refreshSensorsGroups()
+        root.publish()
+      }
     }
   }
 }

@@ -709,6 +709,47 @@ test("fan names: user overrides keyed by chip and label, invalid files ignored",
   assert.equal(M.fanTitle("amdgpu-pci-6500", "fan1", { "amdgpu-pci-6500:fan1": "RX 580 fan" }), "RX 580 fan")
 })
 
+test("hwmon pwm table overrides sensors duty and mode per chip and channel", () => {
+  const table = [
+    "amdgpu pwm1 124 2",
+    "it8686_2005080b pwm1 54 1",
+    "it8686_2005080b pwm5 219 1",
+    "garbage line",
+    "it8686_2005080b pwm9 abc 1",
+    ""
+  ].join("\n")
+  const parsed = M.parseHwmonPwm(table)
+  assert.deepEqual(Object.keys(parsed).sort(), ["amdgpu:pwm1", "it8686_2005080b:pwm1", "it8686_2005080b:pwm5"])
+  assert.deepEqual(parsed["it8686_2005080b:pwm5"], { pwm: 219, pwmEnable: 1 })
+  // No enable column: the mode is unknown, not 0.
+  assert.deepEqual(M.parseHwmonPwm("amdgpu pwm1 100")["amdgpu:pwm1"], { pwm: 100, pwmEnable: null })
+  assert.deepEqual(M.parseHwmonPwm(""), {})
+  assert.deepEqual(M.parseHwmonPwm(null), {})
+
+  const groups = [{
+    chip: "it8686_2005080b-isa-0a40", adapter: "", type: "board", entries: [],
+    fans: [
+      { label: "fan1", rpm: 573, pwm: 27, pwmEnable: 1, controllable: true, hwmon: "it8686_2005080b", pwmName: "pwm1" },
+      { label: "fan2", rpm: 0, pwm: 25.5, pwmEnable: 1, controllable: true, hwmon: "it8686_2005080b", pwmName: "pwm2" },
+      { label: "fan7", rpm: 0, pwm: null, pwmEnable: null, controllable: false, hwmon: "it8686_2005080b", pwmName: null }
+    ]
+  }]
+  const out = M.applyHwmonPwm(groups, table)
+  // The channel with a table line takes the kernel's raw value: 219/255.
+  assert.equal(out[0].fans.length, 3)
+  assert.equal(out[0].fans[0].pwm, 54)
+  assert.ok(Math.abs(M.fanPercent(out[0].fans[0].pwm) - 54 / 255 * 100) < 1e-9)
+  // No table line: the sensors value is kept untouched.
+  assert.equal(out[0].fans[1].pwm, 25.5)
+  assert.equal(out[0].fans[1].pwmEnable, 1)
+  // A fan without a pwm name is never matched.
+  assert.equal(out[0].fans[2].pwm, null)
+  // Source objects are not mutated.
+  assert.equal(groups[0].fans[0].pwm, 27)
+  assert.deepEqual(M.applyHwmonPwm(null, table), [])
+  assert.deepEqual(M.applyHwmonPwm([], table), [])
+})
+
 // -------------------------------------------------------------- formatting
 
 test("byte formatting follows the unit ladder and drops decimals over 100", () => {

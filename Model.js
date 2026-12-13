@@ -551,6 +551,55 @@ function fanTitle(chip, label, names) {
   return displayLabel(label)
 }
 
+// Fan duty and mode straight from the kernel's hwmon files, replacing the
+// pwm values `sensors -j` reported. lm_sensors does not scale pwm the same
+// way for every chip: for the ITE Super I/O family it prints half the raw
+// 0-255 value (a channel at raw 219 comes back as 109.5), so duty read
+// through it is wrong by 2x. Input is one line per pwm file:
+//   <hwmon name> <pwmN> <raw 0-255> <enable>
+// A line for a fan that is not in the groups, or a fan with no line, is
+// left alone.
+function parseHwmonPwm(raw) {
+  var out = {}
+  var lines = String(raw || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var parts = lines[i].trim().split(/\s+/)
+    if (parts.length < 3) continue
+    var value = optionalNumber(parts[2])
+    if (value === null || !/^pwm\d{1,2}$/.test(parts[1])) continue
+    var enable = parts.length >= 4 ? optionalNumber(parts[3]) : null
+    out[parts[0] + ":" + parts[1]] = { pwm: value, pwmEnable: enable }
+  }
+  return out
+}
+
+function applyHwmonPwm(groups, raw) {
+  var table = parseHwmonPwm(raw)
+  var out = []
+  var list = groups || []
+  for (var g = 0; g < list.length; g++) {
+    var group = list[g]
+    var fans = []
+    for (var i = 0; i < (group.fans || []).length; i++) {
+      var fan = group.fans[i]
+      var key = String(fan.hwmon) + ":" + String(fan.pwmName)
+      if (fan.pwmName && table.hasOwnProperty(key)) {
+        fan = mergeInto(fan, { pwm: table[key].pwm, pwmEnable: table[key].pwmEnable })
+      }
+      fans.push(fan)
+    }
+    out.push(mergeInto(group, { fans: fans }))
+  }
+  return out
+}
+
+function mergeInto(obj, patch) {
+  var out = {}
+  for (var k in obj) if (obj.hasOwnProperty(k)) out[k] = obj[k]
+  for (var j in patch) if (patch.hasOwnProperty(j)) out[j] = patch[j]
+  return out
+}
+
 // `sensors -j` output → chips with their temperature features, grouped and
 // ordered the way uBTEMP grouped them (CPU, GPU, NVMe/SSD, HDD, other).
 // Readings outside -50..150°C and thresholds outside 0..150°C (some nvme
@@ -975,6 +1024,8 @@ if (typeof module !== "undefined") {
     displayLabel: displayLabel,
     parseFanNames: parseFanNames,
     fanTitle: fanTitle,
+    parseHwmonPwm: parseHwmonPwm,
+    applyHwmonPwm: applyHwmonPwm,
     parseNvidiaTemp: parseNvidiaTemp,
     parseArecaHw: parseArecaHw,
     mergeGroups: mergeGroups,
