@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# omwatch-drive-temps: per-drive temperatures (°C) for the omwatch temp
+# widget's drive group. One JSON array on stdout, sorted by id:
+#
+#   [{"id":"areca-enc02-slot01","name":"WDC WUH721414ALE604 (SLOT 01)","temp":38},
+#    {"id":"sata-0000:00:17.0-ata-1","name":"Samsung SSD 870 QVO 1TB (SATA 1)","temp":30}]
+#
+# Sources
+#   SATA SSDs   every non-rotational disk behind an ata-* by-id link, read
+#               with `smartctl -n standby`: exit 2 means the drive is parked
+#               and it is skipped untouched — nothing is ever woken.
+#   Areca HDDs  arcctl `disk info` for the slot inventory, then two batched
+#               per-drive sessions: `disk info drv=N` gives "Device
+#               Temperature", the controller's own decode of that drive's
+#               SMART temperature; `disk smart drv=N` gives raw attribute
+#               194, decoded here (WD/HGST pack current/min/max °C into the
+#               48-bit raw, the low 16 bits are the current value — verified
+#               against the controller on this box: raw 253403463718 ↔ 38 C,
+#               raw 244813594664 ↔ 39/40 C across sequential reads). When
+#               both readings land they must agree within $agree_tolerance;
+#               a drive with missing, unreadable or contradicting readings
+#               is omitted (note on stderr) rather than guessed at. The
+#               controller-wide `hw info` ambient is deliberately not used —
+#               one generic number across all drives is worthless.
+#
+# Labels are enclosure/slot keys and SATA port paths: stable across
+# reboots, unique per physical slot, and free of serial numbers.
+#
+# Privilege and failure conventions follow tools/omwatch-k80: self-escalate
+# once via `sudo -n`, cache the array in /run/user/1000 (TTL 30 s — drive
+# temps drift slowly and the sampler ticks every 2 s; a full sweep measures
+# ~7 s, subprocess timeouts cap the worst case at ~100 s), and keep every
+# diagnostic off stdout. Exit 0 with a possibly-partial array when at least
+# one drive read; exit 1 with `[]` when nothing could be read.
+#
+# Test modes — pure stdin→stdout, no hardware, no sudo; used by
+# test/drive-temps.test.js:
+#   --parse-list      arcctl `disk info` inventory   → "drv key disp model" lines
+#   --parse-drive     `disk info drv=N` stream      → "encNN-slotNN temp" pairs
+#   --parse-smart     `disk smart drv=N` stream     → "drv temp" pairs
+#   --parse-smartctl  `smartctl -j` JSON            → current °C
+#   --emit            "id\tname\ttemp" lines        → the JSON array (sorted)
+#   --refresh         main mode, ignoring the cache
+
+set -uo pipefail
+
+cache=/run/omwatch-drive-temps.cache
+arcctl=/usr/bin/arcctl
+arcctl_list_timeout=8    # bare `disk info` sweep measured ~0.8 s
+arcctl_drive_timeout=8   # + 2 s per drive for the batched info session
+arcctl_smart_timeout=8   # + 3 s per drive for the batched smart session
+smartctl_timeout=10
+cache_ttl=30
+agree_tolerance=3        # controller decode vs raw-attr-194 decode, °C
+
+usage() {
+  cat <<'EOF'
+usage: omwatch-drive-temps [--refresh]
+       omwatch-drive-temps --parse-list|--parse-drive|--parse-smart|--parse-smartctl|--emit
+Collects drive temperatures and prints one JSON array on stdout:
+[{"id":...,"name":...,"temp":Celsius},...]. The --parse-*/--emit modes are
+pure stdin→stdout fixtures for test/drive-temps.test.js.
+EOF
+}
+
+# Printable, quote-free, single-spaced text — safe inside a JSON string.
+clean_label() {
+  printf '%s' "$1" | sed -e 's/[]["\\]//g' -e 's/[[:cntrl:]]//g' -e 's/  */ /g' -e 's/^ //;s/ $//'
+}
+
+# arcctl `disk info` inventory → one line per populated drive:
+#   <drv> <encNN-slotNN key> <model>
+# e.g. "9 enc02-slot01 WDC WUH721414ALE604". Empty slots carry N.A./0.0GB
+# capacity and never match the numeric capacity column, so they (and
+# banners, EXTP placeholders, footer text) drop out here. Keys are
+# normalized so enc1's "Slot#1" style and enc2's "SLOT 01" style land on
+# the same shape; the human display is derived from the key downstream.
+parse_arc_list() {
+  local line drv enc kind num rest model cap key
+  local re_row='^ *([0-9]+) +([0-9]+) +(Slot#|SLOT|EXTP) *([0-9]+) +(.+)$'
+  local re_tail='^(.+) +([0-9][0-9.]*(GB|TB|KB|MB|PB)) +([^[:space:]]+) *$'
+  while IFS= read -r line; do
+    [[ $line =~ $re_row ]] || continue
+    drv=${BASH_REMATCH[1]}
+    enc=$(printf '%02d' "$((10#${BASH_REMATCH[2]}))")
+    kind=${BASH_REMATCH[3],,}        # slot | extp
+    kind=${kind%%#*}                 # Slot# → slot
+    num=$(printf '%02d' "$((10#${BASH_REMATCH[4]}))")
+    rest=${BASH_REMATCH[5]}
+    [[ $rest =~ $re_tail ]] || continue
+    cap=${BASH_REMATCH[2]}
+    [[ $cap == [1-9]* ]] || continue
+    model=$(clean_label "${BASH_REMATCH[1]}")
+    [[ -n $model && $model != "N.A." ]] || continue
+    key="enc${enc}-${kind}${num}"
+    printf '%s %s %s\n' "$drv" "$key" "$model"
+  done
+}
+
+# arcctl `disk info drv=N` stream (one or more blocks) → "encNN-slotNN temp"
+# pairs. The block header carries no drive number, so blocks are keyed by
+# their "Device Location" line; a block whose temperature is N.A. or missing
+# contributes nothing and its drive is omitted downstream.
+parse_arc_drive_temps() {
+  local line key=""
+  local re_loc='Enclosure#([0-9]+) +(SLOT|EXTP) +([0-9]+)'
+  local re_temp='Device Temperature +: +([0-9]+) C'
+  while IFS= read -r line; do
+    if [[ $line =~ $re_loc ]]; then
+      key=$(printf 'enc%02d-%s%02d' "$((10#${BASH_REMATCH[1]}))" \
+        "$(printf '%s' "${BASH_REMATCH[2],,}" | tr -d ' ')" "$((10#${BASH_REMATCH[3]}))")
+    elif [[ $line =~ $re_temp ]]; then
+      [[ -n $key ]] && printf '%s %s\n' "$key" "${BASH_REMATCH[1]}"
+      key=""
+    fi
+  done
+}
+
+# arcctl `disk smart drv=N` stream → "drv temp" pairs. Attribute 194's raw
+# value packs current/min/max °C on WD/HGST drives (low 16 bits = current),
+# and on drives reporting a plain raw count the same mask is still the
+# temperature. No 194 row → no pair.
+parse_arc_smart_temps() {
+  local line drv="" raw
+  local re_hdr='S.M.A.R.T Information For Drive\[#([0-9]+)\]'
+  local re_attr='^ *194 +Temperature'
+  while IFS= read -r line; do
+    if [[ $line =~ $re_hdr ]]; then
+      drv=$((10#${BASH_REMATCH[1]}))   # strip the controller's zero-padding
+    elif [[ $line =~ $re_attr ]]; then
+      set -- $line
+      raw=${7:-}
+      if [[ -n $drv && $raw =~ ^[0-9]+$ ]]; then
+        printf '%s %s\n' "$drv" "$(( raw % 65536 ))"
+      fi
+      drv=""
+    fi
+  done
+}
+
+# smartctl -j JSON → current °C. smartmontools resolves each drive's
+# temperature quirks (the 870 QVO exposes only attribute 190) into
+# .temperature.current; missing or non-numeric → no output, still exit 0.
+parse_smartctl_temp() {
+  jq -er '.temperature.current | select(type == "number")' 2>/dev/null || true
+}
+
+# "id<TAB>name<TAB>temp" lines → the JSON array. Input is pre-sorted by id;
+# ids/names were sanitized at collection, temps re-checked here.
+emit_json() {
+  local line rest id name temp
+  local -a entries=()
+  while IFS= read -r line; do
+    id=${line%%$'\t'*}
+    rest=${line#*$'\t'}
+    name=${rest%$'\t'*}
+    temp=${rest##*$'\t'}
+    [[ -n $id && -n $name && $temp =~ ^[0-9]+$ && $temp -le 150 ]] || continue
+    entries+=("{\"id\":\"$id\",\"name\":\"$name\",\"temp\":$temp}")
+  done
+  if ((${#entries[@]})); then
+    local IFS=','
+    printf '[%s]\n' "${entries[*]}"
+  else
+    printf '[]\n'
+  fi
+}
+
+# SATA SSDs: non-rotational disks behind ata-* by-id links (the Areca drives
+# are rotational and excluded here; USB/NVMe never match the by-id prefix).
+# `smartctl -n standby` refuses to spin a parked drive: exit 2 = standby,
+# drive skipped untouched. The id is the by-path PCI/ata-port link.
+scan_ssd() {
+  local link dev path found id port model json code temp
+  for link in /dev/disk/by-id/ata-*; do
+    [[ -e $link ]] || continue
+    [[ $link == *-part* ]] && continue
+    dev=$(basename "$(readlink -f "$link")")
+    [[ $dev =~ ^(sd[a-z]+)$ ]] || continue
+    [[ $(< "/sys/block/$dev/queue/rotational") == 0 ]] || continue
+    found=""
+    for path in /dev/disk/by-path/*; do
+      if [[ $(readlink -f "$path") == */"$dev" ]]; then found=$(basename "$path"); break; fi
+    done
+    if [[ $found != pci-* ]]; then
+      printf 'omitted %s: no stable by-path identity\n' "$dev" >&2
+      continue
+    fi
+    id="sata-${found#pci-}"
+    port=${id##*-ata-}                # ...-ata-1[.0] → 1 (SATA host port)
+    port=${port%.0}
+    json=$(timeout "$smartctl_timeout" smartctl -n standby -j -i -A "/dev/$dev" 2>/dev/null)
+    code=$?
+    if (( code == 2 )); then
+      printf 'skipped %s: drive is in standby, not woken\n' "$id" >&2
+      continue
+    elif (( code != 0 )) || [[ -z $json ]]; then
+      printf 'skipped %s: smartctl failed (exit %s)\n' "$id" "$code" >&2
+      continue
+    fi
+    temp=$(printf '%s' "$json" | parse_smartctl_temp)
+    if [[ -z $temp ]] || (( temp < 0 || temp > 150 )); then
+      printf 'omitted %s: no readable temperature\n' "$id" >&2
+      continue
+    fi
+    # sysfs device/model is the 16-char SAT inquiry string ("Samsung SSD
+    # 870 "); the ATA model in smartctl's JSON is the full name.
+    model=$(printf '%s' "$json" | jq -r '.model_name // empty' 2>/dev/null)
+    model=$(clean_label "${model:-$(cat "/sys/block/$dev/device/model" 2>/dev/null)}")
+    [[ -n $model ]] || model=$dev
+    printf '%s\t%s (SATA %s)\t%s\n' "$id" "$model" "$port" "$temp"
+  done
+}
+
+# Areca HDDs: inventory first, then two batched read-only sessions. When a
+# drive yields both readings they must corroborate (the two reads happen
+# seconds apart, so ±1 °C drift is normal and 3 °C is the bar); the
+# controller's decode wins when corroborated. Missing one side is tolerated;
+# missing both, or contradicting readings, omit the drive.
+scan_areca() {
+  local inv drives cmd out drv key model temp
+  local -a drvs=() keys=() models=()
+  local -A ctrl=() smrt=()
+  local i n tctrl tsmart diff part kind num disp
+
+  inv=$(printf 'disk info\nexit\n' | timeout "$arcctl_list_timeout" sudo -n "$arcctl" 2>/dev/null)
+  if [[ -z $inv ]]; then
+    printf 'areca: no inventory — controller unreachable\n' >&2
+    return 1
+  fi
+  drives=$(printf '%s\n' "$inv" | parse_arc_list)
+  if [[ -z $drives ]]; then
+    printf 'areca: inventory has no populated drives\n' >&2
+    return 1
+  fi
+  while read -r drv key model; do
+    drvs+=("$drv") keys+=("$key") models+=("$model")
+  done <<<"$drives"
+  n=${#drvs[@]}
+
+  cmd=""
+  for drv in "${drvs[@]}"; do cmd+="disk info drv=$drv"$'\n'; done
+  out=$(printf '%s exit\n' "$cmd" | timeout "$((arcctl_drive_timeout + 2 * n))" sudo -n "$arcctl" 2>/dev/null)
+  if [[ $(grep -c 'Drive Information' <<<"$out") -eq $n ]]; then
+    while read -r key temp; do ctrl["$key"]=$temp; done \
+      < <(printf '%s\n' "$out" | parse_arc_drive_temps)
+  else
+    printf 'areca: info blocks incomplete (%s of %s) — controller decodes unusable this sweep\n' \
+      "$(grep -c 'Drive Information' <<<"$out")" "$n" >&2
+  fi
+
+  cmd=""
+  for drv in "${drvs[@]}"; do cmd+="disk smart drv=$drv"$'\n'; done
+  out=$(printf '%s exit\n' "$cmd" | timeout "$((arcctl_smart_timeout + 3 * n))" sudo -n "$arcctl" 2>/dev/null)
+  while read -r drv temp; do smrt["$drv"]=$temp; done \
+    < <(printf '%s\n' "$out" | parse_arc_smart_temps)
+
+  for ((i = 0; i < n; i++)); do
+    drv=${drvs[i]} key=${keys[i]} model=${models[i]}
+    part=${key##*-}                    # slot01 | extp01
+    kind=${part%%[0-9]*}               # slot
+    num=${part//[!0-9]/}               # 01
+    disp="$(printf '%s' "$kind" | tr '[:lower:]' '[:upper:]') $num"   # SLOT 01
+    tctrl=${ctrl["$key"]-} tsmart=${smrt["$drv"]-}
+    temp=""
+    if [[ -n $tctrl && -n $tsmart ]]; then
+      diff=$(( tctrl > tsmart ? tctrl - tsmart : tsmart - tctrl ))
+      if (( diff > agree_tolerance )); then
+        printf 'omitted areca-%s: readings disagree (controller %s °C vs SMART %s °C)\n' \
+          "$key" "$tctrl" "$tsmart" >&2
+        continue
+      fi
+      temp=$tctrl
+    elif [[ -n $tctrl ]]; then
+      temp=$tctrl
+    elif [[ -n $tsmart ]]; then
+      temp=$tsmart
+    else
+      printf 'omitted areca-%s: no readable temperature\n' "$key" >&2
+      continue
+    fi
+    printf 'areca-%s\t%s (%s)\t%s\n' "$key" "$model" "$disp" "$temp"
+  done
+}
+
+main() {
+  local collected entries tmp
+  # A fresh cache is served as-is; drive temps drift slowly and the widget
+  # ticks every 2 s, so back-to-back calls cost one sweep per 30 s. The
+  # --refresh flag forces a sweep (verification, debugging).
+  if [[ $arg != "--refresh" && -f $cache ]]; then
+    if (( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) < cache_ttl )); then
+      cat "$cache"
+      exit 0
+    fi
+  fi
+  collected+="$(scan_ssd)"$'\n'
+  collected+="$(scan_areca)"$'\n'
+  entries=$(printf '%s' "$collected" | LC_ALL=C sort -t$'\t' -k1,1 | emit_json)
+  printf '%s\n' "$entries"
+  if [[ $entries != "[]" ]]; then
+    tmp="${cache}.tmp.$$"
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$entries" > "$tmp"
+    mv "$tmp" "$cache"
+    exit 0
+  fi
+  rm -f "$cache"
+  exit 1
+}
+
+arg=${1:-}
+case $arg in
+  --parse-list)     parse_arc_list; exit ;;
+  --parse-drive)    parse_arc_drive_temps; exit ;;
+  --parse-smart)    parse_arc_smart_temps; exit ;;
+  --parse-smartctl) parse_smartctl_temp; exit ;;
+  --emit)           LC_ALL=C sort -t$'\t' -k1,1 | emit_json; exit ;;
+  -h|--help)        usage; exit 0 ;;
+esac
+
+# Main mode needs root for smartctl SAT passthrough and the arcctl CLI;
+# escalate exactly once, like omwatch-k80.
+[ "$(id -u)" = 0 ] || exec sudo -n "$0" "$@"
+
+case $arg in
+  ""|--refresh) main ;;
+  *)            usage >&2; exit 64 ;;
+esac
