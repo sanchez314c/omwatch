@@ -19,7 +19,11 @@
 # original raw → mode 2, validates the readback, and only then clears the
 # state; any failure keeps the state, best-effort reverts the mode, and
 # exits nonzero so the panel flags the fan. No state, corrupt state, or a
-# seed that does not stick = refusal, never a bare flip.
+# seed that does not stick = refusal, never a bare flip. One exception:
+# a channel already in enable=2 (driver auto) with no saved state has
+# nothing to restore — `auto` there is a clean no-op (exit 0), which is
+# what the fancurve daemon's shutdown pass hits for channels it never
+# touched. enable != 2 with no state still refuses, fail-closed.
 # All other chips (amdgpu, IT8792 firmware vectors, anything else): set and
 # auto behave exactly as the original helper did — no state captured, auto
 # is a bare mode flip. If a duty write fails after the switch to manual,
@@ -224,44 +228,54 @@ case $cmd in
     if seed_chip; then
       lock_channel
       sf=$(state_file)
-      if [[ ! -e $sf ]]; then
-        echo "no saved original duty for $name/$pwm; refusing auto (run set first)" >&2
-        exit 1
-      fi
-      if ! orig=$(read_num "$sf") || (( orig > 255 )); then
-        echo "corrupt state file $sf; refusing auto" >&2
-        exit 1
-      fi
-      # Restore: mode 1 → original raw → mode 2, validate, then clear.
+      # Pre-call mode, read before anything else: both the no-op rule and
+      # the unwind after a failed write need it.
       if ! prev=$(read_num "$base/${pwm}_enable") || (( prev > 2 )); then
         echo "cannot read $base/${pwm}_enable; refusing auto" >&2
         exit 1
       fi
-      if ! sysfs_write "$base/${pwm}_enable" 1; then
-        echo "write $base/${pwm}_enable failed" >&2
-        exit 1
+      if [[ ! -e $sf ]]; then
+        # No saved state. A channel already on driver control (enable=2)
+        # has nothing to restore: clean no-op, exit 0 through the standard
+        # readback below — this is what the fancurve daemon's shutdown pass
+        # hits for channels it never touched. Anything else stays a
+        # fail-closed refusal, never a bare flip.
+        if [[ $prev != 2 ]]; then
+          echo "no saved original duty for $name/$pwm; refusing auto (run set first)" >&2
+          exit 1
+        fi
+      else
+        if ! orig=$(read_num "$sf") || (( orig > 255 )); then
+          echo "corrupt state file $sf; refusing auto" >&2
+          exit 1
+        fi
+        # Restore: mode 1 → original raw → mode 2, validate, then clear.
+        if ! sysfs_write "$base/${pwm}_enable" 1; then
+          echo "write $base/${pwm}_enable failed" >&2
+          exit 1
+        fi
+        if ! sysfs_write "$base/$pwm" "$orig"; then
+          echo "write $base/$pwm failed; restoring mode $prev" >&2
+          revert_mode "$prev"
+          exit 1
+        fi
+        seeded=$(read_num "$base/$pwm") || seeded=""
+        if [[ $seeded != "$orig" ]]; then
+          echo "duty seed did not stick (read back '$seeded', want $orig); restoring mode $prev" >&2
+          revert_mode "$prev"
+          exit 1
+        fi
+        if ! sysfs_write "$base/${pwm}_enable" 2; then
+          echo "write $base/${pwm}_enable failed" >&2
+          exit 1
+        fi
+        final=$(read_num "$base/${pwm}_enable") || final=""
+        if [[ $final != 2 ]]; then
+          echo "mode readback is '$final', want 2" >&2
+          exit 1
+        fi
+        rm -f -- "$sf"                   # validated: consume the saved original
       fi
-      if ! sysfs_write "$base/$pwm" "$orig"; then
-        echo "write $base/$pwm failed; restoring mode $prev" >&2
-        revert_mode "$prev"
-        exit 1
-      fi
-      seeded=$(read_num "$base/$pwm") || seeded=""
-      if [[ $seeded != "$orig" ]]; then
-        echo "duty seed did not stick (read back '$seeded', want $orig); restoring mode $prev" >&2
-        revert_mode "$prev"
-        exit 1
-      fi
-      if ! sysfs_write "$base/${pwm}_enable" 2; then
-        echo "write $base/${pwm}_enable failed" >&2
-        exit 1
-      fi
-      final=$(read_num "$base/${pwm}_enable") || final=""
-      if [[ $final != 2 ]]; then
-        echo "mode readback is '$final', want 2" >&2
-        exit 1
-      fi
-      rm -f -- "$sf"                   # validated: consume the saved original
     else
       # Bare mode flip, as the original helper did (amdgpu recomputes its
       # curve; IT8792 restores its firmware vectors in the driver).

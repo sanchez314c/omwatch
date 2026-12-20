@@ -355,7 +355,15 @@ Panel {
       case "cpu": return "CPU " + Model.formatPercent(primaryValue, fmt)
       case "memory": return "RAM " + Model.formatPercent(primaryValue, fmt)
       case "gpu": return "GPU " + Model.formatPercent(primaryValue, fmt)
-      case "temp": return Model.formatTemp(primaryValue, fmt)
+      case "temp": {
+        var avg = Model.avgTemp(reading.groups || [])
+        var raid = Model.raidTemp(reading.groups || [])
+        if (avg !== null && raid !== null)
+          return Model.formatTemp(avg, fmt) + " | " + Model.formatTemp(raid, fmt)
+        if (avg !== null)
+          return Model.formatTemp(avg, fmt)
+        return Model.formatTemp(primaryValue, fmt)
+      }
       case "net": return "↓" + Model.compactRate(reading.rxRate, fmt)
         + " ↑" + Model.compactRate(reading.txRate, fmt)
       case "disk": return "R" + Model.compactRate(reading.readRate, fmt)
@@ -910,6 +918,186 @@ Panel {
     }
   }
 
+  // Staged Quiet Curves: the ON/OFF toggle for the omwatch-fancurve daemon,
+  // as the fan tab's first row. Self-contained like RtxFans: its own tool
+  // probe (FileView), its own status poll, its own enable/disable runs —
+  // all through the fixed helper path with argv arrays under `timeout`,
+  // never shell strings; the tool escalates itself, the panel never runs
+  // sudo. Polls only while the panel is open AND this row is visible —
+  // i.e. only while the Fan Control tab is showing: a closed panel or the
+  // temperatures tab spawns nothing. Status reads are unprivileged.
+  component FancurveToggle: Column {
+    id: fancurve
+
+    // The panel agent passes root.opened; together with `visible` this is
+    // the whole polling gate.
+    property bool panelOpen: false
+
+    readonly property string toolPath: "/home/user/.local/bin/omwatch-fancurve"
+    property bool toolInstalled: false
+    property var st: null
+    property string statusError: ""
+    property string actionError: ""
+    readonly property bool active: st !== null && st.active === true
+
+    width: parent ? parent.width : 0
+    spacing: Style.space(2)
+
+    onVisibleChanged: if (visible) pollNow()
+    onPanelOpenChanged: if (panelOpen) pollNow()
+    Component.onCompleted: pollNow()
+
+    function pollNow() {
+      // The single refresh gate: closed or hidden means no process.
+      if (!fancurve.panelOpen || !fancurve.visible) return
+      if (statusProc.running) return
+      statusProc.command = ["timeout", "6", fancurve.toolPath, "status"]
+      statusProc.running = true
+    }
+
+    function runAction(cmd) {
+      if (actionProc.running) return
+      fancurve.actionError = ""
+      actionProc.command = ["timeout", "20", fancurve.toolPath, cmd]
+      actionProc.running = true
+    }
+
+    FileView {
+      path: fancurve.toolPath
+      printErrors: false
+      onLoaded: fancurve.toolInstalled = true
+      onLoadFailed: fancurve.toolInstalled = false
+    }
+
+    Timer {
+      id: pollTimer
+      interval: 5000
+      running: fancurve.panelOpen && fancurve.visible && fancurve.toolInstalled
+      repeat: true
+      onTriggered: fancurve.pollNow()
+    }
+
+    Process {
+      id: statusProc
+
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          try {
+            var parsed = JSON.parse(text)
+            if (parsed.error) {
+              fancurve.statusError = parsed.error
+              fancurve.st = null
+            } else {
+              fancurve.statusError = ""
+              fancurve.st = parsed
+            }
+          } catch (e) {
+            fancurve.statusError = "unreadable status output"
+            fancurve.st = null
+          }
+        }
+      }
+      onExited: function(exitCode) {
+        if (exitCode !== 0 && fancurve.st === null && fancurve.statusError === "")
+          fancurve.statusError = "status failed"
+      }
+    }
+
+    Process {
+      id: actionProc
+
+      stdout: StdioCollector {
+        waitForEnd: true
+      }
+      onExited: function(exitCode) {
+        if (exitCode !== 0 && fancurve.actionError === "")
+          fancurve.actionError = "toggle failed"
+        // Re-read right away so the state word comes from the helper,
+        // not from what the panel just asked for.
+        fancurve.pollNow()
+      }
+    }
+
+    PanelSectionHeader {
+      text: strings.t("panel.fanStagedCurves")
+    }
+
+    // Unavailable: helper not deployed. Status and toggles both need it.
+    Text {
+      visible: !fancurve.toolInstalled
+      width: parent.width
+      textFormat: Text.PlainText
+      text: strings.t("panel.fanStagedUnavailable")
+      color: root.mutedColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.italic: true
+    }
+
+    // The row itself: the accurate word from the helper's own status on
+    // the left, the toggle on the right.
+    Item {
+      visible: fancurve.toolInstalled
+      width: parent.width
+      height: Math.max(curvesState.implicitHeight, curvesButton.implicitHeight)
+
+      Text {
+        id: curvesState
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - curvesButton.width - Style.space(10)
+        textFormat: Text.PlainText
+        text: fancurve.st === null ? "…"
+          : (fancurve.active
+             ? strings.t("panel.fanStagedOn")
+             : strings.t("panel.fanStagedOff"))
+        color: fancurve.active ? root.foreground : root.mutedColor
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+      }
+
+      Button {
+        id: curvesButton
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: fancurve.active
+          ? strings.t("panel.fanStagedDisable")
+          : strings.t("panel.fanStagedEnable")
+        fontFamily: root.fontFamily
+        fontSize: Style.font.caption
+        onClicked: fancurve.runAction(fancurve.active ? "disable" : "enable")
+      }
+    }
+
+    // Shown only while the curves hold the fans: manual slider writes are
+    // allowed but get rewritten at the next stage change.
+    Text {
+      visible: fancurve.active
+      width: parent.width
+      textFormat: Text.PlainText
+      wrapMode: Text.WordWrap
+      text: strings.t("panel.fanStagedManualNote")
+      color: root.mutedColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      font.italic: true
+    }
+
+    // Errors surface here: a refused toggle or an unreadable status.
+    Text {
+      visible: fancurve.actionError !== "" || fancurve.statusError !== ""
+      width: parent.width
+      textFormat: Text.PlainText
+      text: fancurve.actionError !== "" ? fancurve.actionError : fancurve.statusError
+      color: root.errorColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+  }
+
   // ------------------------------------------------------------- CPU detail
 
   Component {
@@ -1376,6 +1564,13 @@ Panel {
     Column {
       width: parent ? parent.width : 0
       spacing: Style.space(10)
+
+      // Staged quiet curves: the daemon toggle, always the first row of
+      // the fan tab. It polls only while this tab is showing (the Loader
+      // below instantiates this component only for "fans").
+      FancurveToggle {
+        panelOpen: root.opened
+      }
 
       Repeater {
         model: root.namedFanGroups

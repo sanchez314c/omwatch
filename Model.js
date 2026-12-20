@@ -11,6 +11,13 @@
 var SECTOR_SIZE = 512 // bytes, /proc/diskstats sectors
 var HISTORY = 60      // samples kept per metric
 
+// PCI vendor:device ids for AMD cards this box knows; unknown pairs fall
+// back to "AMD vvvv:dddd" instead of the bare sysfs node name. (1002:67df
+// is Polaris 20 XTX, the RX 580.)
+var AMD_GPU_NAMES = {
+  "1002:67df": "RX 580"
+}
+
 // Metrics the plugin understands, in panel order.
 var METRICS = ["cpu", "memory", "gpu", "disk", "net", "temp"]
 
@@ -366,6 +373,10 @@ function parseAmdCardPaths(paths) {
 
     var cardMatch = path.match(/\/(card\d+)\/device\//)
     if (!cardMatch) continue
+    // Symlink-followed detours into sibling functions (the HDMI audio
+    // device under consumer:/supplier:) carry the WRONG ids for this card:
+    // only files directly under /cardN/device/ describe the GPU itself.
+    if (path.indexOf("consumer:") !== -1 || path.indexOf("supplier:") !== -1) continue
     var card = cardMatch[1]
 
     var file = path.split("/").pop()
@@ -374,7 +385,10 @@ function parseAmdCardPaths(paths) {
       "mem_info_vram_used": "vramUsed",
       "mem_info_vram_total": "vramTotal",
       "temp1_input": "temp",
-      "power1_average": "power"
+      "power1_average": "power",
+      "power1_input": "power",
+      "vendor": "vendorId",
+      "device": "deviceId"
     }
     var key = known[file]
     if (!key) continue
@@ -398,7 +412,7 @@ function parseAmdCardPaths(paths) {
 function buildAmdCatPlan(cards) {
   var argv = []
   var slots = [] // {card, key}
-  var order = ["busy", "vramUsed", "vramTotal", "temp", "power"]
+  var order = ["busy", "vramUsed", "vramTotal", "temp", "power", "vendorId", "deviceId"]
   var list = cards || []
   for (var i = 0; i < list.length; i++) {
     for (var j = 0; j < order.length; j++) {
@@ -427,9 +441,17 @@ function parseAmdReads(plan, raw) {
   var cards = {}
   var order = []
   for (var i = 0; i < slots.length; i++) {
-    var value = optionalNumber(lines[i])
-    if (value === null) continue
     var slot = slots[i]
+    var value = null
+    if (slot.key === "vendorId" || slot.key === "deviceId") {
+      // These files carry "0x1002"-style ids: keep the raw hex, parseFloat
+      // would truncate "0x1002" to 0.
+      value = String(lines[i]).replace(/^\s+|\s+$/g, "").toLowerCase().replace(/^0x/, "")
+      if (value === "") value = null
+    } else {
+      value = optionalNumber(lines[i])
+    }
+    if (value === null) continue
     if (!cards[slot.card]) {
       cards[slot.card] = { card: slot.card, values: {} }
       order.push(slot.card)
@@ -441,13 +463,22 @@ function parseAmdReads(plan, raw) {
   for (var j = 0; j < order.length; j++) {
     var entry = cards[order[j]]
     var v = entry.values
+    // A card that yielded only vendor/device files (the NVIDIA drm node has
+    // none of the amdgpu metrics) must not become a phantom row.
+    if (v.busy === undefined && v.vramUsed === undefined &&
+        v.vramTotal === undefined && v.temp === undefined &&
+        v.power === undefined) continue
     var busy = v.busy === undefined ? null : clampPercent(v.busy)
     var vramTotal = v.vramTotal === undefined ? null : v.vramTotal
     var vramUsed = v.vramUsed === undefined ? null : v.vramUsed
+    var pair = (v.vendorId || "") + ":" + (v.deviceId || "")
+    var name = v.vendorId && v.deviceId
+      ? (AMD_GPU_NAMES[pair] || ("AMD " + pair))
+      : entry.card
     out.push({
       vendor: "sysfs",
       id: entry.card,
-      name: entry.card,
+      name: name,
       util: busy,
       memUsedMb: vramUsed === null ? null : vramUsed / (1024 * 1024),
       memTotalMb: vramTotal === null ? null : vramTotal / (1024 * 1024),
@@ -815,6 +846,41 @@ function maxTemp(groups) {
   return max
 }
 
+// Average temperature across all valid sensor readings (excludes bogus <=0 or >=150 readings).
+function avgTemp(groups) {
+  var sum = 0
+  var count = 0
+  var list = groups || []
+  for (var i = 0; i < list.length; i++) {
+    var entries = list[i].entries || []
+    for (var j = 0; j < entries.length; j++) {
+      var t = entries[j].temp
+      if (typeof t === "number" && isFinite(t) && t > 0 && t < 150) {
+        sum += t
+        count++
+      }
+    }
+  }
+  return count > 0 ? sum / count : null
+}
+
+// RAID controller temperature (hottest valid reading in any type === "raid" group).
+function raidTemp(groups) {
+  var max = null
+  var list = groups || []
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].type !== "raid") continue
+    var entries = list[i].entries || []
+    for (var j = 0; j < entries.length; j++) {
+      var t = entries[j].temp
+      if (typeof t === "number" && isFinite(t) && t > 0 && t < 150) {
+        if (max === null || t > max) max = t
+      }
+    }
+  }
+  return max
+}
+
 // ---------------------------------------------------------------- fan math
 
 // A pwm duty below this percent could stall a hot box, so the panel never
@@ -1030,6 +1096,8 @@ if (typeof module !== "undefined") {
     parseArecaHw: parseArecaHw,
     mergeGroups: mergeGroups,
     maxTemp: maxTemp,
+    avgTemp: avgTemp,
+    raidTemp: raidTemp,
     FAN_MIN_PERCENT: FAN_MIN_PERCENT,
     fanPercent: fanPercent,
     fanFloor: fanFloor,

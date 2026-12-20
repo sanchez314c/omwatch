@@ -238,7 +238,8 @@ Item {
     command: ["find", "-L", "/sys/class/drm", "-maxdepth", "5", "(",
       "-name", "gpu_busy_percent", "-o", "-name", "mem_info_vram_used", "-o",
       "-name", "mem_info_vram_total", "-o", "-name", "temp1_input", "-o",
-      "-name", "power1_average", ")"]
+      "-name", "power1_average", "-o", "-name", "power1_input", "-o",
+      "-name", "vendor", "-o", "-name", "device", ")"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {

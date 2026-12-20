@@ -882,6 +882,34 @@ test("metric level wires the right threshold family to each metric", () => {
   assert.equal(M.metricLevel("net", null), 0)
 })
 
+test("amd rows take a real name from vendor/device ids and read power1_input", () => {
+  const plan = M.buildAmdCatPlan([{ card: "card2", files: {
+    busy: "/sys/class/drm/card2/device/gpu_busy_percent",
+    vramUsed: "/sys/class/drm/card2/device/mem_info_vram_used",
+    vramTotal: "/sys/class/drm/card2/device/mem_info_vram_total",
+    temp: "/sys/class/drm/card2/device/hwmon/hwmon2/temp1_input",
+    power: "/sys/class/drm/card2/device/hwmon/hwmon2/power1_input",
+    vendorId: "/sys/class/drm/card2/device/vendor",
+    deviceId: "/sys/class/drm/card2/device/device",
+  } }])
+  const raw = ["12", "1048576", "8388608", "52000", "18400000", "0x1002", "0x67df"].join("\n")
+  const rows = M.parseAmdReads(plan, raw)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].name, "RX 580")
+  assert.equal(rows[0].util, 12)
+  assert.equal(rows[0].tempC, 52)
+  assert.equal(rows[0].powerW, 18.4)
+})
+
+test("a sysfs card with only vendor/device files produces no phantom row", () => {
+  const plan = M.buildAmdCatPlan([{ card: "card1", files: {
+    vendorId: "/sys/class/drm/card1/device/vendor",
+    deviceId: "/sys/class/drm/card1/device/device",
+  } }])
+  const rows = M.parseAmdReads(plan, "0x10de\n0x2204")
+  assert.equal(rows.length, 0)
+})
+
 // ------------------------------------------------------------------ report
 
 for (const failure of failures) {

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Staged quiet fan curves: `tools/omwatch-fancurve` (Master Control installs it
+  to `~/.local/bin/omwatch-fancurve`, with `tools/omwatch-fancurve.service` to
+  `/etc/systemd/system/`) holds every controllable channel on a quiet-first
+  staged curve with a 3 C hysteresis — the four it8686 channels and the RX 580
+  through `omwatch-fanctl`, the RTX 3090 through `omwatch-rtx-fans` under its
+  supervised lease (lease renewed before expiry, heartbeat touched every poll).
+  `~/.config/omwatch/fan-curves.json` seeds itself with the default wiring on
+  first run; the Samsung 970 EVO contributes to the case-hub max at a -15 C
+  offset (Phoenix runs ~25 C hotter than its NAND), and the K80 Nidec channel
+  ships `"enabled": false` behind its unverified tach/PWM quirk. SIGTERM — and
+  any exit path — restores every channel the daemon engaged to driver Auto.
+- The fan tab gains a "Staged quiet curves" ON/OFF row at the top, wired to
+  the helper's `status`/`enable`/`disable` (argv arrays under `timeout`; the
+  helper escalates itself). It polls only while the panel is open and the Fan
+  Control tab is showing.
+- `omwatch-fanctl auto` on an it8686* channel already at enable=2 with no
+  saved state is now a clean no-op (exit 0, standard readback) instead of a
+  refusal — the fancurve shutdown pass hits exactly that state on channels it
+  never touched. enable != 2 with no state still refuses, fail-closed.
+
 - Split temperatures and fan controls by device. Show both K80 dies from the existing cache, isolate source failures and retain conflicting drive readings with the higher temperature selected.
 - Add RTX 3090 per-channel RPM, linked and independent control, temperature curve and supervised return to NVIDIA Auto.
 

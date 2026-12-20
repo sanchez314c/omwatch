@@ -48,6 +48,13 @@
   "panel.fanAuto": "Auto",
   "panel.fanManual": "Manual",
   "panel.fanControlUnavailable": "Fan control unavailable",
+  "panel.fanStagedCurves": "Staged quiet curves",
+  "panel.fanStagedOn": "On — staged quiet curves are running",
+  "panel.fanStagedOff": "Off — fans on driver control",
+  "panel.fanStagedEnable": "Enable",
+  "panel.fanStagedDisable": "Disable",
+  "panel.fanStagedUnavailable": "Staged curve control unavailable",
+  "panel.fanStagedManualNote": "Manual slider changes are overridden at the next stage change while the curves are on.",
 
   "missing.procUnavailable": "This metric reads /proc, which could not be read on this machine.",
   "missing.noSensors": "lm_sensors is not installed or reported no chips. Install lm_sensors and run sensors-detect.",

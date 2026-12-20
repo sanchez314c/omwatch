@@ -13,9 +13,10 @@
 # → 2, validate then clear, zero-duty originals); strict gating (amdgpu and
 # IT8792 keep bare set/auto and never get state); fail-closed (unreadable
 # original, state-save failure, corrupt state, auto without state);
-# immediate mode revert when a duty write fails after switching to manual;
-# atomic state writes (no temp residue); locking; permissions; environment
-# rules (privileged refuses overrides, unprivileged needs both).
+# the enable=2-with-no-state clean no-op (and its enable=1/0 refusal
+# siblings); immediate mode revert when a duty write fails after switching
+# to manual; atomic state writes (no temp residue); locking; permissions;
+# environment rules (privileged refuses overrides, unprivileged needs both).
 #
 # Run: bash test/fanctl.test.sh
 # Deps: bash, coreutils, flock (util-linux). No network, no deploy. One
@@ -184,13 +185,42 @@ check "it8792 auto is a bare flip with no state" "enable=2 pwm=220" "$OUT"
 # ---------------------------------------------------------------------------
 CURRENT_TEST="it8686-auto-no-state-fails-closed"
 new_chip hwmon4
-add_pwm 3 2 70
+# enable=1 (manual) with no saved state: nothing to restore, no right to
+# bare-flip — refusal. (enable=2 with no state is the clean no-op below.)
+add_pwm 3 1 70
 run_fanctl auto "$CHIP_NAME" pwm3
 if (( RC != 0 )); then ok "auto without saved state refused"; else bad "auto without saved state refused — rc=$RC"; fi
 err_has "refusing auto"
-check "mock untouched (mode)" "2" "$(mock_enable_val 3)"
+check "mock untouched (mode)" "1" "$(mock_enable_val 3)"
 check "mock untouched (duty)" "70" "$(mock_duty_val 3)"
 check "no state created by refused auto" "<absent>" "$(state_of "$CHIP_NAME" 3)"
+
+# ---------------------------------------------------------------------------
+CURRENT_TEST="it8686-auto-no-state-enable0-fails-closed"
+new_chip hwmon4
+add_pwm 3 0 255
+run_fanctl auto "$CHIP_NAME" pwm3
+if (( RC != 0 )); then ok "auto without saved state at enable=0 refused"; else bad "auto without saved state at enable=0 refused — rc=$RC"; fi
+err_has "refusing auto"
+check "mock untouched (mode)" "0" "$(mock_enable_val 3)"
+check "mock untouched (duty)" "255" "$(mock_duty_val 3)"
+
+# ---------------------------------------------------------------------------
+CURRENT_TEST="it8686-auto-already-auto-clean-noop"
+new_chip hwmon4
+# enable=2 (driver auto) with no saved state: nothing to restore — the
+# helper exits 0 cleanly, writes nothing, saves nothing, and still prints
+# the standard readback. This is the fancurve daemon's shutdown pass on
+# channels it never touched.
+add_pwm 3 2 70
+clear_state "$CHIP_NAME" 3
+run_fanctl auto "$CHIP_NAME" pwm3
+check_rc 0
+check "noop output is the standard readback" "enable=2 pwm=70" "$OUT"
+check "noop leaves mode alone" "2" "$(mock_enable_val 3)"
+check "noop leaves duty alone" "70" "$(mock_duty_val 3)"
+check "noop creates no state" "<absent>" "$(state_of "$CHIP_NAME" 3)"
+check "noop stderr is empty" "" "$ERR"
 
 # ---------------------------------------------------------------------------
 CURRENT_TEST="first-touch-from-enable0-captures-255"
