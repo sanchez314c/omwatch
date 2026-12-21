@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Zero-RPM stall recovery in `tools/omwatch-fancurve`: once an engaged hwmon
+  channel has been observed spinning, three consecutive 0 RPM reads while
+  commanding above 0% trigger an `auto` -> `set` recovery cycle (rate-limited
+  to once every 30 s). Fans without a tachometer never false-trigger.
 - The case-hub max now includes Tesla K80 die 0: a `maxOf` may carry a
   non-sensors source (`{"source": "omwatch-k80", "die": 0}`), resolved from
   the caller's sampled K80 reading and skipped when the die is unreadable

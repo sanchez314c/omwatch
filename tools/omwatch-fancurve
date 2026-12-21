@@ -100,6 +100,14 @@ RESYNC_S_MIN = 30.0
 DUTY_FLOOR = 51
 DUTY_CEIL = 255
 
+# Zero-RPM stall recovery: if a previously spinning hwmon fan reads 0 RPM for
+# STALL_TICKS_DEFAULT consecutive ticks while engaged above 0%, cycle
+# auto -> set (rate-limited by STALL_RECOVER_COOLDOWN_S) so a stalled channel
+# cannot bake hardware silently. Fans without a tach (never > 0) stay armed off.
+STALL_TICKS_DEFAULT = 3
+STALL_RECOVER_COOLDOWN_S = 30.0
+SYSFS_HWMON_DEFAULT = "/sys/class/hwmon"
+
 # omwatch-rtx-fans write bounds and lease shape: the card's own minimum is
 # 30%, the tool clamps ttl to 900 s and the stale window to 90 s, and the
 # daemon re-engages before the lease can run out (the heartbeat touch every
@@ -608,6 +616,63 @@ def hwmon_auto(chip, pwm):
     return True
 
 
+def read_hwmon_rpm(chip, pwm, sysfs_root=None):
+    """Live fan RPM for hwmon `chip`/`pwm` (pwmN -> fanN_input), or None."""
+    if not chip or not pwm or not pwm.startswith("pwm"):
+        return None
+    idx = pwm[3:]
+    if not idx.isdigit():
+        return None
+    root = sysfs_root or os.environ.get("OMWATCH_FANCURVE_SYSFS") or SYSFS_HWMON_DEFAULT
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.startswith("hwmon"):
+            continue
+        base = os.path.join(root, entry)
+        try:
+            with open(os.path.join(base, "name"), "r", encoding="utf-8") as fh:
+                if fh.read().strip() != chip:
+                    continue
+            with open(os.path.join(base, "fan%s_input" % idx), "r", encoding="utf-8") as fh:
+                raw = fh.read().strip()
+        except OSError:
+            continue
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def check_fan_stall(st, rpm, now, stall_ticks=STALL_TICKS_DEFAULT,
+                    cooldown_s=STALL_RECOVER_COOLDOWN_S):
+    """Track tach health for one engaged hwmon channel; True when recovery should run.
+
+    Only arms once `rpm > 0` has been observed, so fans with no tach wire never
+    false-trigger. A previously spinning fan stuck at 0 RPM for `stall_ticks`
+    consecutive polls triggers recovery at most once per `cooldown_s`.
+    """
+    if st is None or rpm is None:
+        return False
+    if rpm > 0:
+        st["sawSpin"] = True
+        st["zeroTicks"] = 0
+        return False
+    if not st.get("sawSpin") or (st.get("target") or 0) <= 0:
+        return False
+    st["zeroTicks"] = st.get("zeroTicks", 0) + 1
+    if st["zeroTicks"] < stall_ticks:
+        return False
+    last = st.get("lastRecoverAt")
+    if last is not None and (now - last) < cooldown_s:
+        return False
+    st["lastRecoverAt"] = now
+    return True
+
+
 def rtx_engage(percent):
     """omwatch-rtx-fans manual --pct under a full-length supervised lease."""
     argv = ["timeout", "20", rtx_tool(), "manual",
@@ -831,21 +896,37 @@ def tick(cfg, engaged, notes, now):
             target = st["target"]
             force = True
 
-        if target is None:
-            continue
-        verb = "renewing" if force else ("raising" if (current is not None
-                                       and target > current) else
-                                      ("lowering" if current is not None
-                                       else "engaging"))
-        if apply_channel(ch, target):
-            log("%s: %s %s to %g%% at %.0fC%s" % (
-                name, verb, "lease" if force else "stage", target, temp,
-                "" if st is None else " (was %g%%)" % current))
-            engaged[name] = {"kind": ch.get("kind"), "target": target,
-                             "changedAt": now,
-                             "chip": ch.get("chip"), "pwm": ch.get("pwm")}
-        # A failed apply keeps the previous engaged state so the next tick
-        # retries; the hysteresis gate makes that a bounded retry storm.
+        if target is not None:
+            verb = "renewing" if force else ("raising" if (current is not None
+                                           and target > current) else
+                                          ("lowering" if current is not None
+                                           else "engaging"))
+            if apply_channel(ch, target):
+                log("%s: %s %s to %g%% at %.0fC%s" % (
+                    name, verb, "lease" if force else "stage", target, temp,
+                    "" if st is None else " (was %g%%)" % current))
+                prev_st = st or {}
+                engaged[name] = {
+                    "kind": ch.get("kind"),
+                    "target": target,
+                    "changedAt": now,
+                    "chip": ch.get("chip"),
+                    "pwm": ch.get("pwm"),
+                    "sawSpin": prev_st.get("sawSpin", False),
+                    "zeroTicks": prev_st.get("zeroTicks", 0),
+                    "lastRecoverAt": prev_st.get("lastRecoverAt"),
+                }
+            # A failed apply keeps the previous engaged state so the next tick
+            # retries; the hysteresis gate makes that a bounded retry storm.
+
+        st = engaged.get(name)
+        if st is not None and st.get("kind") == "hwmon":
+            rpm = read_hwmon_rpm(st["chip"], st["pwm"])
+            if check_fan_stall(st, rpm, now):
+                log("%s: stall detected (0 RPM while commanding %g%%); cycling auto->set" % (
+                    name, st["target"]))
+                hwmon_auto(st["chip"], st["pwm"])
+                hwmon_set(st["chip"], st["pwm"], st["target"])
 
 
 def note(key, text, notes):

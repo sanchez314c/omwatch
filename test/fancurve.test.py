@@ -480,6 +480,53 @@ def test_load_config_reports_problems():
         assert "schema" in err, "wrong schema names the problem"
 
 
+# ------------------------------------------------------- stall detection
+
+def test_read_hwmon_rpm_reads_and_handles_missing():
+    with tempfile.TemporaryDirectory() as tmp:
+        h = os.path.join(tmp, "hwmon5")
+        os.makedirs(h)
+        with open(os.path.join(h, "name"), "w") as fh:
+            fh.write("it8792_2005080b\n")
+        with open(os.path.join(h, "fan1_input"), "w") as fh:
+            fh.write("8881\n")
+        eq(fc.read_hwmon_rpm("it8792_2005080b", "pwm1", sysfs_root=tmp), 8881,
+           "reads matching hwmon fanN_input")
+        eq(fc.read_hwmon_rpm("it8792_2005080b", "pwm2", sysfs_root=tmp), None,
+           "missing fan2_input returns None")
+        eq(fc.read_hwmon_rpm("nope", "pwm1", sysfs_root=tmp), None,
+           "unknown chip returns None")
+        eq(fc.read_hwmon_rpm("it8792_2005080b", "bad", sysfs_root=tmp), None,
+           "invalid pwm name returns None")
+
+
+def test_check_fan_stall_requires_prior_spin():
+    st = {"target": 55}
+    for t in range(10):
+        eq(fc.check_fan_stall(st, 0, now=float(t * 3)), False,
+           "fan that never spun (no tach) never triggers stall")
+
+
+def test_check_fan_stall_triggers_after_threshold_and_respects_cooldown():
+    st = {"target": 55}
+    eq(fc.check_fan_stall(st, 8800, now=0.0), False, "spinning arms guard")
+    eq(fc.check_fan_stall(st, 0, now=3.0), False, "1st zero tick holds")
+    eq(fc.check_fan_stall(st, 0, now=6.0), False, "2nd zero tick holds")
+    eq(fc.check_fan_stall(st, 0, now=9.0), True, "3rd zero tick triggers recovery")
+    eq(fc.check_fan_stall(st, 0, now=12.0), False, "cooldown suppresses immediate retry")
+    eq(fc.check_fan_stall(st, 0, now=39.0), True, "cooldown elapsed allows retry")
+
+
+def test_check_fan_stall_resets_when_spin_returns():
+    st = {"target": 55}
+    fc.check_fan_stall(st, 8800, now=0.0)
+    fc.check_fan_stall(st, 0, now=3.0)
+    fc.check_fan_stall(st, 0, now=6.0)
+    eq(fc.check_fan_stall(st, 8500, now=9.0), False, "spin return clears zeroTicks")
+    eq(st["zeroTicks"], 0, "zeroTicks reset to 0")
+    eq(fc.check_fan_stall(st, 0, now=12.0), False, "single blip after reset holds")
+
+
 # ----------------------------------------------------------------- main
 
 def main():
