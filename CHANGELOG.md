@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The case-hub max now includes Tesla K80 die 0: a `maxOf` may carry a
+  non-sensors source (`{"source": "omwatch-k80", "die": 0}`), resolved from
+  the caller's sampled K80 reading and skipped when the die is unreadable
+  (e.g. after a bus fall-off). Previously the hub followed only CPU, NVMe
+  and RX 580, so a K80-only load left the case fans at their low stage
+  while the Nidec blower ran to 100% — the card then fell off the bus.
+  `sensor_uses_k80` keeps the K80 sampler on whenever an enabled channel
+  reads the die (top-level or nested in a `maxOf`).
 - Staged quiet fan curves: `tools/omwatch-fancurve` (Master Control installs it
   to `~/.local/bin/omwatch-fancurve`, with `tools/omwatch-fancurve.service` to
   `/etc/systemd/system/`) holds every controllable channel on a quiet-first

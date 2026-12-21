@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""omwatch-fancurve: staged quiet fan curves for omwatch (bar plugin).
+
+A small daemon that holds every controllable fan on quiet, staged duty
+curves driven by the box's own temperature sources, and gives them back to
+the drivers untouched on exit. It complements the panel's per-fan manual
+controls (omwatch-fanctl, omwatch-rtx-fans); it never replaces them.
+
+Channels (the omarchy-hack wiring, encoded in the default config):
+  it8686_2005080b  pwm1 CPU cooler (other), pwm5 CPU cooler (rear),
+                   pwm2 Crucial 1TB NVMe, pwm3 case hub (rear + 3 front)
+  amdgpu           pwm1 RX 580 edge
+  RTX 3090         both fans through omwatch-rtx-fans (30-100% NVML)
+  it8792_2005080b  pwm1 Tesla K80 Nidec — shipped "enabled": false: the
+                   tach/PWM pair on that chip has an unverified quirk, so
+                   it stays out of the live set until a physical step-test
+                   says otherwise.
+
+Temperatures: `sensors -j` for the hwmon side (coretemp Package id 0,
+amdgpu edge, the nvme-pci chips), omwatch-rtx-fans status for the 3090,
+omwatch-k80 for the (disabled) Tesla dies. The Samsung 970 EVO contributes
+to the case-hub max with a -15 C offset: its Phoenix controller reads
+about 25 C hotter than the NAND, and the hub fans should follow the NAND.
+
+Commands, all explicit; nothing is written on load:
+  status    one-line JSON: {enabled, active, configPath, channels, error}
+            (reads systemctl state and the config; never escalates)
+  enable    systemctl enable --now omwatch-fancurve.service, self-escalating
+            with `sudo -n` when needed
+  disable   systemctl disable --now omwatch-fancurve.service, same rules
+  run       the daemon loop. Reads ~/.config/omwatch/fan-curves.json
+            (creating the default quiet-first staged config when missing),
+            polls the sensors every 3 s, and applies each enabled channel's
+            staged curve with a 3 C hysteresis: a stage change only lands
+            after the temperature moves 3 degrees past the current stage's
+            boundary (or after the resync window, so a drifted write is
+            eventually refreshed). hwmon channels go through
+            omwatch-fanctl set (which captures each it8686 channel's
+            original duty on first write, fail-closed); the RTX 3090 goes
+            through omwatch-rtx-fans manual --pct under its own supervised
+            lease, with the heartbeat touched every poll so the guard sees
+            a live holder. On SIGTERM/SIGINT (and on any exit path) every
+            channel the daemon engaged is restored to driver Auto before
+            the process leaves; a channel it never engaged is left alone
+            (omwatch-fanctl auto treats already-Auto stateless channels as
+            a clean no-op for exactly this pass).
+
+Curve math is pure and importable: stage_value, stage_edges,
+evaluate_curve, percent_to_duty, default_config, validate_config and
+resolve_sensor_temp touch no sysfs and no subprocesses, so tests can
+exercise staging, hysteresis and config generation directly (see
+test/fancurve.test.py).
+
+Overrides, for tests only; production runs use the fixed paths:
+  OMWATCH_FANCURVE_CONFIG    config path (default the fixed user path)
+  OMWATCH_FANCURVE_FANCTL    omwatch-fanctl path
+  OMWATCH_FANCURVE_RTX_FANS  omwatch-rtx-fans path
+  OMWATCH_FANCURVE_K80       omwatch-k80 path
+  OMWATCH_FANCURVE_SENSORS   sensors binary
+  OMWATCH_FANCURVE_UNIT      systemd unit name
+  OMWATCH_FANCURVE_NO_ESCALATE  enable/disable refuse instead of sudo
+
+Contract with the panel: the deployed binary lives at
+/home/heathen-admin/.local/bin/omwatch-fancurve (Master Control installs
+tools/omwatch-fancurve there, like omwatch-fanctl), and the deployed unit
+at /etc/systemd/system/omwatch-fancurve.service. The fan tab's toggle row
+calls `status` unprivileged and enable/disable through the same fixed
+path; the tool escalates itself, the panel never runs sudo.
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+UNIT_DEFAULT = "omwatch-fancurve.service"
+
+CONFIG_PATH_DEFAULT = "/home/heathen-admin/.config/omwatch/fan-curves.json"
+FANCTL_PATH_DEFAULT = "/home/heathen-admin/.local/bin/omwatch-fanctl"
+RTX_TOOL_PATH_DEFAULT = "/home/heathen-admin/.local/bin/omwatch-rtx-fans"
+K80_TOOL_PATH_DEFAULT = "/home/heathen-admin/.local/bin/omwatch-k80"
+
+SCHEMA = 1
+POLL_S_DEFAULT = 3
+POLL_S_MIN, POLL_S_MAX = 1, 60
+HYSTERESIS_C_DEFAULT = 3.0
+HYSTERESIS_C_MIN, HYSTERESIS_C_MAX = 0.5, 10.0
+RESYNC_S_DEFAULT = 120.0
+RESYNC_S_MIN = 30.0
+
+# omwatch-fanctl's stall floor: a duty command never lands below 51/255
+# (20%), whatever the curve stage says, so a bad stage can never stall a fan.
+DUTY_FLOOR = 51
+DUTY_CEIL = 255
+
+# omwatch-rtx-fans write bounds and lease shape: the card's own minimum is
+# 30%, the tool clamps ttl to 900 s and the stale window to 90 s, and the
+# daemon re-engages before the lease can run out (the heartbeat touch every
+# poll keeps the guard from reverting in between).
+RTX_PCT_MIN, RTX_PCT_MAX = 30, 100
+RTX_TTL_S = 900
+RTX_STALE_S = 90
+RTX_REENGAGE_S = 120
+
+CHIP_RE = r"^[a-z0-9_]+$"          # hwmon names passed to omwatch-fanctl
+PWM_RE = r"^pwm[0-9]{1,2}$"
+NAME_RE = r"^[a-z0-9][a-z0-9-]*$"
+# sensors -j chip ids carry hyphens and dots (nvme-pci-0100, acpitz-acpi-0);
+# they are never fanctl arguments, so their shape is looser.
+SENSOR_CHIP_RE = r"^[a-z0-9][a-z0-9_.-]*$"
+
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr)
+
+
+def env_path(var, default):
+    return os.environ.get(var) or default
+
+
+def config_path():
+    return env_path("OMWATCH_FANCURVE_CONFIG", CONFIG_PATH_DEFAULT)
+
+
+def fanctl_tool():
+    return env_path("OMWATCH_FANCURVE_FANCTL", FANCTL_PATH_DEFAULT)
+
+
+def rtx_tool():
+    return env_path("OMWATCH_FANCURVE_RTX_FANS", RTX_TOOL_PATH_DEFAULT)
+
+
+def k80_tool():
+    return env_path("OMWATCH_FANCURVE_K80", K80_TOOL_PATH_DEFAULT)
+
+
+def sensors_bin():
+    return env_path("OMWATCH_FANCURVE_SENSORS", "sensors")
+
+
+def unit_name():
+    return env_path("OMWATCH_FANCURVE_UNIT", UNIT_DEFAULT)
+
+
+# ------------------------------------------------------- curve math (pure)
+
+def stage_value(temp, stages):
+    """Pure temperature -> percent mapping for staged bands.
+
+    stages are [{"maxC": 40, "percent": 35}, ...] with strictly ascending
+    thresholds; the value applies at or below its threshold, and the
+    hottest stage's value also covers everything above the last threshold.
+    """
+    for st in stages:
+        if temp <= st["maxC"]:
+            return st["percent"]
+    return stages[-1]["percent"]
+
+
+def stage_edges(stages):
+    """Per-percent-value band edges (low, high) for the hysteresis gate.
+
+    low is the previous stage's maxC (None for the first stage); high is
+    this stage's maxC, None for the hottest stage, whose value also covers
+    everything above the last threshold. Duplicate percents collapse to
+    the last stage carrying that value, the same way omwatch-rtx-fans'
+    band_edges merges bands.
+    """
+    edges = {}
+    low = None
+    for st in stages:
+        edges[st["percent"]] = (low, st["maxC"])
+        low = st["maxC"]
+    hottest = stages[-1]["percent"]
+    edges[hottest] = (edges[hottest][0], None)
+    return edges
+
+
+def evaluate_curve(temp, stages, current=None, seconds_since_change=None,
+                   hysteresis_c=HYSTERESIS_C_DEFAULT,
+                   resync_s=RESYNC_S_DEFAULT):
+    """The percent to apply now for `temp`, gated by hysteresis; None holds.
+
+    current is the percent this daemon last commanded on the channel (None
+    right after start, which always applies). A *differing* target lands
+    only after the temperature moves hysteresis_c degrees past the current
+    stage's boundary in the direction of the change — or after resync_s
+    since the last commanded change, so a drifted or externally reverted
+    write is eventually re-asserted without waiting for a crossing. An
+    unknown commanded value recovers control immediately.
+    """
+    target = stage_value(temp, stages)
+    if target == current:
+        return None
+    if current is None:
+        return target
+    if seconds_since_change is None or seconds_since_change >= resync_s:
+        return target
+    edges = stage_edges(stages)
+    if current not in edges:
+        return target
+    low, high = edges[current]
+    if target > current:
+        # Heating: must be past the upper edge plus hysteresis.
+        if high is None or temp < high + hysteresis_c:
+            return None
+        return target
+    # Cooling: must be below the lower edge minus hysteresis.
+    if low is None or temp > low - hysteresis_c:
+        return None
+    return target
+
+
+def percent_to_duty(percent):
+    """Curve percent -> raw pwm duty, floored to fanctl's stall floor."""
+    duty = int(math.floor(float(percent) * DUTY_CEIL / 100.0))
+    return max(DUTY_FLOOR, min(DUTY_CEIL, duty))
+
+
+# ------------------------------------------------------ default config
+
+def default_config():
+    """The quiet-first staged config, matching the omarchy-hack wiring.
+
+    Quiet-first: the coldest stage of every channel is its lowest duty,
+    the hottest stage keeps headroom under the drivers' own ceilings, and
+    the K80 channel ships disabled behind its unverified tach/PWM quirk.
+    The Samsung 970 EVO (nvme-pci-0800) contributes to the case-hub max
+    with a -15 C offset so the hub fans follow the NAND, not the ~25 C
+    hotter Phoenix controller.
+    """
+    cpu_stages = [
+        {"maxC": 40, "percent": 35},
+        {"maxC": 55, "percent": 50},
+        {"maxC": 65, "percent": 70},
+        {"maxC": 80, "percent": 100},
+    ]
+    return {
+        "schema": SCHEMA,
+        "pollSeconds": POLL_S_DEFAULT,
+        "hysteresisC": HYSTERESIS_C_DEFAULT,
+        "resyncSeconds": int(RESYNC_S_DEFAULT),
+        "channels": [
+            {
+                "name": "cpu-cooler-other",
+                "kind": "hwmon",
+                "label": "CPU cooler (other head)",
+                "chip": "it8686_2005080b",
+                "pwm": "pwm1",
+                "enabled": True,
+                "sensor": {"chip": "coretemp", "label": "Package id 0"},
+                "stages": cpu_stages,
+            },
+            {
+                "name": "cpu-cooler-rear",
+                "kind": "hwmon",
+                "label": "CPU cooler (rear head)",
+                "chip": "it8686_2005080b",
+                "pwm": "pwm5",
+                "enabled": True,
+                "sensor": {"chip": "coretemp", "label": "Package id 0"},
+                "stages": cpu_stages,
+            },
+            {
+                "name": "nvme-crucial",
+                "kind": "hwmon",
+                "label": "Crucial 1TB NVMe",
+                "chip": "it8686_2005080b",
+                "pwm": "pwm2",
+                "enabled": True,
+                "sensor": {"chip": "nvme-pci-0100", "max": True},
+                "stages": [
+                    {"maxC": 45, "percent": 35},
+                    {"maxC": 55, "percent": 60},
+                    {"maxC": 70, "percent": 100},
+                ],
+            },
+            {
+                "name": "case-hub",
+                "kind": "hwmon",
+                "label": "Case hub (rear + 3 front)",
+                "chip": "it8686_2005080b",
+                "pwm": "pwm3",
+                "enabled": True,
+                "sensor": {"maxOf": [
+                    {"chip": "coretemp", "label": "Package id 0"},
+                    {"chip": "nvme-pci-0100", "max": True},
+                    {"chip": "nvme-pci-0800", "label": "Sensor 2", "offsetC": -15},
+                    {"chip": "amdgpu", "label": "edge"},
+                    {"source": "omwatch-k80", "die": 0},
+                ]},
+                "stages": [
+                    {"maxC": 38, "percent": 30},
+                    {"maxC": 48, "percent": 45},
+                    {"maxC": 58, "percent": 65},
+                    {"maxC": 70, "percent": 85},
+                ],
+            },
+            {
+                "name": "rx580",
+                "kind": "hwmon",
+                "label": "RX 580",
+                "chip": "amdgpu",
+                "pwm": "pwm1",
+                "enabled": True,
+                "sensor": {"chip": "amdgpu", "label": "edge"},
+                "stages": [
+                    {"maxC": 45, "percent": 30},
+                    {"maxC": 60, "percent": 50},
+                    {"maxC": 75, "percent": 75},
+                    {"maxC": 85, "percent": 90},
+                ],
+            },
+            {
+                "name": "rtx-3090",
+                "kind": "rtx",
+                "label": "RTX 3090 (both fans)",
+                "enabled": True,
+                "sensor": {"source": "rtx-status"},
+                "stages": [
+                    {"maxC": 40, "percent": 35},
+                    {"maxC": 55, "percent": 50},
+                    {"maxC": 65, "percent": 70},
+                    {"maxC": 75, "percent": 85},
+                    {"maxC": 85, "percent": 95},
+                ],
+            },
+            {
+                "name": "k80-nidec",
+                "kind": "hwmon",
+                "label": "Tesla K80 (Nidec)",
+                "chip": "it8792_2005080b",
+                "pwm": "pwm1",
+                "enabled": False,
+                "note": "tach/PWM quirk unverified on this chip — enable only "
+                        "after a physical step-test proves the tach tracks pwm",
+                "sensor": {"source": "omwatch-k80", "die": 0},
+                "stages": [
+                    {"maxC": 40, "percent": 35},
+                    {"maxC": 55, "percent": 55},
+                    {"maxC": 70, "percent": 80},
+                    {"maxC": 80, "percent": 100},
+                ],
+            },
+        ],
+    }
+
+
+def _valid_sensor_spec(spec, enabled):
+    """Shape-check one sensor spec. Returns an error string or None."""
+    if not isinstance(spec, dict):
+        return "sensor must be an object"
+    if "maxOf" in spec:
+        subs = spec["maxOf"]
+        if not isinstance(subs, list) or not subs:
+            return "maxOf must be a non-empty list"
+        for sub in subs:
+            err = _valid_sensor_spec(sub, enabled)
+            if err is not None:
+                return "maxOf: %s" % err
+    elif "source" in spec:
+        if spec["source"] not in ("rtx-status", "omwatch-k80"):
+            return "unknown sensor source %r" % (spec["source"],)
+        die = spec.get("die", 0)
+        if not isinstance(die, int) or die < 0:
+            return "omwatch-k80 die must be a non-negative int"
+    elif "chip" in spec:
+        if not re_match(SENSOR_CHIP_RE, spec["chip"]):
+            return "bad sensor chip %r" % (spec["chip"],)
+        if not spec.get("max") and not isinstance(spec.get("label"), str):
+            return "sensor needs a label (or max: true)"
+    else:
+        return "sensor needs chip/label, max, maxOf, or source"
+    off = spec.get("offsetC", 0)
+    if not isinstance(off, (int, float)) or isinstance(off, bool):
+        return "offsetC must be a number"
+    return None
+
+
+def re_match(pattern, value):
+    return isinstance(value, str) and re.match(pattern, value) is not None
+
+
+def validate_config(cfg):
+    """A config is usable only if it shapes up. Returns an error or None."""
+    if not isinstance(cfg, dict):
+        return "config must be an object"
+    if cfg.get("schema") != SCHEMA:
+        return "unsupported schema %r (want %d)" % (cfg.get("schema"), SCHEMA)
+    poll = cfg.get("pollSeconds", POLL_S_DEFAULT)
+    if not isinstance(poll, int) or isinstance(poll, bool) \
+            or not (POLL_S_MIN <= poll <= POLL_S_MAX):
+        return "pollSeconds must be an int in %d-%d" % (POLL_S_MIN, POLL_S_MAX)
+    hyst = cfg.get("hysteresisC", HYSTERESIS_C_DEFAULT)
+    if not isinstance(hyst, (int, float)) or isinstance(hyst, bool) \
+            or not (HYSTERESIS_C_MIN <= hyst <= HYSTERESIS_C_MAX):
+        return "hysteresisC must be a number in %.1f-%.1f" % (
+            HYSTERESIS_C_MIN, HYSTERESIS_C_MAX)
+    resync = cfg.get("resyncSeconds", int(RESYNC_S_DEFAULT))
+    if not isinstance(resync, (int, float)) or isinstance(resync, bool) \
+            or resync < RESYNC_S_MIN:
+        return "resyncSeconds must be a number >= %g" % RESYNC_S_MIN
+    channels = cfg.get("channels")
+    if not isinstance(channels, list) or not channels:
+        return "channels must be a non-empty list"
+    seen = set()
+    for ch in channels:
+        if not isinstance(ch, dict):
+            return "channel entries must be objects"
+        name = ch.get("name")
+        if not re_match(NAME_RE, name):
+            return "bad channel name %r" % (name,)
+        if name in seen:
+            return "duplicate channel name %r" % (name,)
+        seen.add(name)
+        kind = ch.get("kind")
+        if kind not in ("hwmon", "rtx"):
+            return "channel %s: unknown kind %r" % (name, kind)
+        enabled = ch.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return "channel %s: enabled must be a bool" % name
+        if kind == "hwmon":
+            if not re_match(CHIP_RE, ch.get("chip")):
+                return "channel %s: bad chip" % name
+            if not re_match(PWM_RE, ch.get("pwm")):
+                return "channel %s: bad pwm" % name
+        sensor = ch.get("sensor")
+        if enabled and sensor is None and kind == "hwmon":
+            # An enabled hwmon channel must say what drives it; rtx
+            # channels read their own status, so the key is optional there.
+            return "channel %s: enabled hwmon channels need a sensor" % name
+        if sensor is not None:
+            err = _valid_sensor_spec(sensor, enabled)
+            if err is not None:
+                return "channel %s: %s" % (name, err)
+        stages = ch.get("stages")
+        if not isinstance(stages, list) or not stages:
+            return "channel %s: stages must be a non-empty list" % name
+        lo, hi = (RTX_PCT_MIN, RTX_PCT_MAX) if kind == "rtx" else (0, 100)
+        last = None
+        for st in stages:
+            if not isinstance(st, dict):
+                return "channel %s: stages must be objects" % name
+            maxc = st.get("maxC")
+            pct = st.get("percent")
+            if not isinstance(maxc, (int, float)) or isinstance(maxc, bool):
+                return "channel %s: stage maxC must be a number" % name
+            if not isinstance(pct, (int, float)) or isinstance(pct, bool):
+                return "channel %s: stage percent must be a number" % name
+            if last is not None and maxc <= last:
+                return "channel %s: stage maxC must ascend strictly" % name
+            if not (lo <= pct <= hi):
+                return "channel %s: stage percent %g outside %g-%g" % (
+                    name, pct, lo, hi)
+            last = maxc
+    return None
+
+
+# --------------------------------------------------- sensor resolution
+
+def _temp_inputs(label_dict):
+    """Every tempN_input value in one sensors -j label dict."""
+    if not isinstance(label_dict, dict):
+        return []
+    out = []
+    for key, val in label_dict.items():
+        if key.endswith("_input") and key.startswith("temp") \
+                and isinstance(val, (int, float)) and not isinstance(val, bool):
+            out.append(float(val))
+    return out
+
+
+def resolve_sensor_temp(sensors_map, spec, sources=None):
+    """Evaluate one sensor spec against a `sensors -j` dict. None = unreadable.
+
+    Pure over the map: no sysfs, no subprocesses. offsetC shifts a reading
+    (the Samsung 970 EVO's -15 C NAND correction); maxOf takes the highest
+    contributor after each one's own offset. `sources` carries the
+    non-sensors readings the caller sampled ("omwatch-k80" -> die 0 C), so
+    a maxOf can put the Tesla dies next to the hwmon chips; a missing or
+    unreadable source is skipped exactly like a missing chip.
+    """
+    if not isinstance(spec, dict):
+        return None
+    off = spec.get("offsetC", 0) or 0
+    if "maxOf" in spec:
+        readings = []
+        for sub in spec["maxOf"]:
+            val = resolve_sensor_temp(sensors_map, sub, sources)
+            if val is not None:
+                readings.append(val)
+        return (max(readings) + off) if readings else None
+    if "source" in spec:
+        # Only die 0 is sampled by the daemon; any other die is unreadable.
+        if sources and spec.get("die", 0) in (0, None):
+            val = sources.get(spec.get("source"))
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val) + off
+        return None
+    chip_name = spec.get("chip")
+    chip = (sensors_map or {}).get(chip_name)
+    if not isinstance(chip, dict) and isinstance(chip_name, str) and isinstance(sensors_map, dict):
+        prefix = chip_name + "-"
+        for k, v in sensors_map.items():
+            if isinstance(k, str) and k.startswith(prefix) and isinstance(v, dict):
+                chip = v
+                break
+    if not isinstance(chip, dict):
+        return None
+    if spec.get("max"):
+        readings = []
+        for label_dict in chip.values():
+            readings.extend(_temp_inputs(label_dict))
+        return (max(readings) + off) if readings else None
+    label_dict = chip.get(spec.get("label"))
+    readings = _temp_inputs(label_dict)
+    return (max(readings) + off) if readings else None
+
+
+# ------------------------------------------------------------- subprocess
+
+def run_cmd(argv, timeout_s=15):
+    """Run argv (a list, never a shell string). None on spawn/timeout failure."""
+    try:
+        return subprocess.run(argv, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout_s,
+                              text=True)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        eprint("omwatch-fancurve: %s failed: %s" % (argv[0], exc))
+        return None
+
+
+def read_temps():
+    """`sensors -j` under timeout, parsed; None when sensors cannot report."""
+    proc = run_cmd(["timeout", "5", sensors_bin(), "-j"], timeout_s=8)
+    if proc is None or proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_rtx_status(touch):
+    """omwatch-rtx-fans status --json; the touch keeps its guard's
+    heartbeat fresh while this daemon holds the lease. Parses stdout
+    whatever the exit code — the tool reports failures as JSON too."""
+    argv = ["timeout", "8", rtx_tool(), "status", "--json"]
+    if touch:
+        argv.append("--touch")
+    proc = run_cmd(argv, timeout_s=12)
+    if proc is None or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_k80_temp(die):
+    """One K80 die's temperature from omwatch-k80's CSV, or None."""
+    proc = run_cmd(["timeout", "10", k80_tool()], timeout_s=14)
+    if proc is None or proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        # index,name,util.gpu,mem.used,mem.total,temperature.gpu,power.draw
+        if len(cols) >= 6 and cols[0] == str(die):
+            try:
+                return float(cols[5])
+            except ValueError:
+                return None
+    return None
+
+
+def hwmon_set(chip, pwm, percent):
+    """omwatch-fanctl set: manual duty, original captured on first write."""
+    duty = percent_to_duty(percent)
+    proc = run_cmd(["timeout", "10", fanctl_tool(), "set", chip, pwm, str(duty)])
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr.strip() if proc else "") or "exit"
+        eprint("omwatch-fancurve: fanctl set %s %s %d failed: %s"
+               % (chip, pwm, duty, err))
+        return False
+    return True
+
+
+def hwmon_auto(chip, pwm):
+    """omwatch-fanctl auto: validated restore of the original duty + mode 2."""
+    proc = run_cmd(["timeout", "10", fanctl_tool(), "auto", chip, pwm])
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr.strip() if proc else "") or "exit"
+        eprint("omwatch-fancurve: fanctl auto %s %s failed: %s" % (chip, pwm, err))
+        return False
+    return True
+
+
+def rtx_engage(percent):
+    """omwatch-rtx-fans manual --pct under a full-length supervised lease."""
+    argv = ["timeout", "20", rtx_tool(), "manual",
+            "--pct", str(int(round(percent))),
+            "--ttl", str(RTX_TTL_S), "--stale", str(RTX_STALE_S)]
+    proc = run_cmd(argv, timeout_s=25)
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr.strip() if proc else "") or "exit"
+        eprint("omwatch-fancurve: rtx manual %d%% failed: %s"
+               % (int(round(percent)), err))
+        return False
+    return True
+
+
+def rtx_auto():
+    """omwatch-rtx-fans auto: verified revert to the driver's control."""
+    proc = run_cmd(["timeout", "30", rtx_tool(), "auto"], timeout_s=35)
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr.strip() if proc else "") or "exit"
+        eprint("omwatch-fancurve: rtx auto failed: %s" % err)
+        return False
+    return True
+
+
+# ----------------------------------------------------------------- config
+
+def load_config(path, create):
+    """Read the config; optionally write the default first. (cfg, error)."""
+    if create and not os.path.exists(path):
+        err = write_default_config(path)
+        if err is not None:
+            return None, err
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except OSError as exc:
+        return None, "cannot read %s: %s" % (path, exc)
+    except ValueError as exc:
+        return None, "cannot parse %s: %s" % (path, exc)
+    err = validate_config(cfg)
+    if err is not None:
+        return None, "%s: %s" % (path, err)
+    return cfg, None
+
+
+def write_default_config(path):
+    """Atomically land the default quiet-first config. None on success."""
+    d = os.path.dirname(path)
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".fan-curves.", dir=d)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(default_config(), fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        return "cannot write default config %s: %s" % (path, exc)
+    return None
+
+
+# ------------------------------------------------------------- systemctl
+
+def systemctl(*args):
+    return run_cmd(["systemctl", *args], timeout_s=20)
+
+
+def service_enabled():
+    proc = systemctl("is-enabled", unit_name())
+    return bool(proc and proc.returncode == 0)
+
+
+def service_active():
+    proc = systemctl("is-active", unit_name())
+    return bool(proc and proc.returncode == 0
+                and proc.stdout.strip() == "active")
+
+
+def ensure_privileged_or_refuse(action):
+    """True when the caller may proceed; False after printing the refusal.
+
+    enable/disable talk to the system bus and the unit files, which needs
+    root; the tool escalates itself with `sudo -n` (the panel never does).
+    """
+    if os.geteuid() == 0:
+        return True
+    if os.environ.get("OMWATCH_FANCURVE_NO_ESCALATE") == "1":
+        eprint("%s needs root; escalation disabled by "
+               "OMWATCH_FANCURVE_NO_ESCALATE" % action)
+        return False
+    argv = ["sudo", "-n", sys.executable, os.path.abspath(__file__),
+            *sys.argv[1:]]
+    os.execvp("sudo", argv)
+    eprint("sudo -n failed; %s needs root" % action)
+    return False
+
+
+# ----------------------------------------------------------------- daemon
+
+def channel_temp(ch, ctx, rtx_status):
+    """The live temperature for one channel, or None when unreadable.
+
+    hwmon channels read the sensors -j map (including offset/maxOf specs);
+    an omwatch-k80 sensor reads the helper's CSV; rtx channels read the
+    temperature straight from the omwatch-rtx-fans status they need anyway.
+    """
+    kind = ch.get("kind")
+    if kind == "rtx":
+        if rtx_status is None or rtx_status.get("error"):
+            return None
+        temp = rtx_status.get("tempC")
+        return float(temp) if isinstance(temp, (int, float)) else None
+    spec = ch.get("sensor") or {}
+    if spec.get("source") == "omwatch-k80":
+        return ctx.get("k80temp")
+    return resolve_sensor_temp(ctx.get("sensors"), spec,
+                               {"omwatch-k80": ctx.get("k80temp")})
+
+
+def apply_channel(ch, target):
+    if ch.get("kind") == "rtx":
+        return rtx_engage(target)
+    return hwmon_set(ch["chip"], ch["pwm"], target)
+
+
+def restore_channel(st):
+    if st["kind"] == "rtx":
+        return rtx_auto()
+    return hwmon_auto(st["chip"], st["pwm"])
+
+
+def rtx_needs_reengage(st, rtx_status, now):
+    """True when the supervised lease must be re-asserted at the same
+    percent: the guard reverted it externally (stale heartbeat, expiry,
+    thermal), or the lease is close to running out."""
+    manual = (rtx_status or {}).get("manual") or {}
+    if manual.get("active") is not True:
+        return True
+    lease_end = manual.get("leaseEndsAt")
+    if not isinstance(lease_end, (int, float)):
+        return True
+    return (lease_end - now) < RTX_REENGAGE_S
+
+
+def sensor_uses_k80(spec):
+    """True when a sensor spec reads omwatch-k80 at any nesting depth."""
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("source") == "omwatch-k80":
+        return True
+    subs = spec.get("maxOf")
+    return isinstance(subs, list) and any(sensor_uses_k80(s) for s in subs)
+
+
+def tick(cfg, engaged, notes, now):
+    """One daemon decision cycle over every configured channel.
+
+    `engaged` carries what this daemon has commanded per channel name;
+    `notes` dedupes per-channel log lines so a dead sensor does not spam
+    the journal every 3 s. Returns True while healthy.
+    """
+    channels = cfg.get("channels", [])
+    want_sensors = any(
+        ch.get("enabled", True) and ch.get("kind") == "hwmon"
+        and (ch.get("sensor") or {}).get("source") != "omwatch-k80"
+        for ch in channels)
+    want_k80 = any(
+        ch.get("enabled", True) and sensor_uses_k80(ch.get("sensor"))
+        for ch in channels)
+    want_rtx = any(
+        ch.get("enabled", True) and ch.get("kind") == "rtx"
+        for ch in channels)
+
+    ctx = {
+        "sensors": read_temps() if want_sensors else {},
+        "k80temp": read_k80_temp(0) if want_k80 else None,
+    }
+    # Heartbeat only while the daemon actually holds the RTX lease; a bare
+    # start with nothing engaged sends no touch and writes nothing.
+    rtx_touch = want_rtx and any(
+        engaged.get(ch.get("name"), {}).get("kind") == "rtx"
+        for ch in channels)
+    rtx_status = read_rtx_status(rtx_touch) if want_rtx else None
+    if want_rtx and rtx_status is None:
+        note("rtx", "rtx status unreadable this tick; holding", notes)
+
+    hyst = float(cfg.get("hysteresisC", HYSTERESIS_C_DEFAULT))
+    resync = float(cfg.get("resyncSeconds", RESYNC_S_DEFAULT))
+
+    for ch in channels:
+        name = ch.get("name")
+        if not ch.get("enabled", True):
+            st = engaged.pop(name, None)
+            if st is not None:
+                log("config disabled %s; restoring driver control" % name)
+                restore_channel(st)
+            continue
+
+        st = engaged.get(name)
+        current = st["target"] if st else None
+        since = (now - st["changedAt"]) if st else None
+        temp = channel_temp(ch, ctx, rtx_status)
+        if temp is None:
+            note(name, "sensor unreadable; holding", notes)
+            continue
+        note(name, None, notes)  # readable again: allow the next failure line
+
+        target = evaluate_curve(temp, ch["stages"], current, since,
+                                hysteresis_c=hyst, resync_s=resync)
+        force = False
+        if target is None and ch.get("kind") == "rtx" and st is not None \
+                and rtx_needs_reengage(st, rtx_status, now):
+            # Same percent, fresh lease: not a curve change, a renewal.
+            target = st["target"]
+            force = True
+
+        if target is None:
+            continue
+        verb = "renewing" if force else ("raising" if (current is not None
+                                       and target > current) else
+                                      ("lowering" if current is not None
+                                       else "engaging"))
+        if apply_channel(ch, target):
+            log("%s: %s %s to %g%% at %.0fC%s" % (
+                name, verb, "lease" if force else "stage", target, temp,
+                "" if st is None else " (was %g%%)" % current))
+            engaged[name] = {"kind": ch.get("kind"), "target": target,
+                             "changedAt": now,
+                             "chip": ch.get("chip"), "pwm": ch.get("pwm")}
+        # A failed apply keeps the previous engaged state so the next tick
+        # retries; the hysteresis gate makes that a bounded retry storm.
+
+
+def note(key, text, notes):
+    """Log a per-key condition only when it changes, not every tick."""
+    if notes.get(key) == text:
+        return
+    notes[key] = text
+    if text:
+        log("%s: %s" % (key, text))
+
+
+def log(msg):
+    print("[fancurve %d] %s" % (os.getpid(), msg), flush=True)
+
+
+def reload_config_if_changed(cfg, cfg_path, cfg_mtime):
+    """Pick up config edits without a restart; invalid edits keep the last
+    good config. Returns (cfg, mtime)."""
+    try:
+        mtime = os.stat(cfg_path).st_mtime
+    except OSError:
+        return cfg, cfg_mtime
+    if mtime == cfg_mtime:
+        return cfg, cfg_mtime
+    fresh, err = load_config(cfg_path, create=False)
+    if fresh is None:
+        log("config reload refused (%s); keeping last good config" % err)
+        return cfg, mtime  # do not re-parse the same bad file every tick
+    log("config reloaded from %s" % cfg_path)
+    return fresh, mtime
+
+
+def restore_all(engaged):
+    """Back to driver control for everything this daemon engaged."""
+    failures = 0
+    for name, st in sorted(engaged.items()):
+        log("restoring %s to driver Auto" % name)
+        if not restore_channel(st):
+            failures += 1
+            log("restore of %s FAILED — run `omwatch-fanctl auto %s %s` "
+                "(or `omwatch-rtx-fans auto`) by hand" % (
+                    name, st.get("chip"), st.get("pwm")))
+    return failures
+
+
+def cmd_run(args):
+    cfg_path = args.config or config_path()
+    cfg, err = load_config(cfg_path, create=True)
+    if cfg is None:
+        eprint("omwatch-fancurve: %s" % err)
+        return EXIT_FAILURE
+    cfg_mtime = os.stat(cfg_path).st_mtime
+
+    stop = threading.Event()
+
+    def on_signal(signum, _frame):
+        log("signal %d received; restoring driver control and exiting" % signum)
+        stop.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    poll_s = int(cfg.get("pollSeconds", POLL_S_DEFAULT))
+    engaged = {}
+    notes = {}
+    log("started: config %s, poll %ds, hysteresis %.1fC, resync %gs"
+        % (cfg_path, poll_s, float(cfg.get("hysteresisC", HYSTERESIS_C_DEFAULT)),
+           float(cfg.get("resyncSeconds", RESYNC_S_DEFAULT))))
+    try:
+        while not stop.is_set():
+            cfg, cfg_mtime = reload_config_if_changed(cfg, cfg_path, cfg_mtime)
+            poll_s = int(cfg.get("pollSeconds", POLL_S_DEFAULT))
+            try:
+                tick(cfg, engaged, notes, time.time())
+            except Exception as exc:  # a bad tick must never skip the restore
+                eprint("omwatch-fancurve: tick failed: %r" % (exc,))
+            # Interruptible sleep: the signal handler sets the event, so a
+            # SIGTERM mid-wait restores immediately instead of 3 s later.
+            stop.wait(poll_s)
+    finally:
+        failures = restore_all(engaged)
+        if failures:
+            eprint("omwatch-fancurve: %d restore(s) failed; fans listed "
+                   "above may still be on manual duty" % failures)
+        else:
+            log("all engaged channels restored to driver Auto; exiting")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------- commands
+
+def cmd_status(args):
+    """Service + config state as one JSON line. Never escalates."""
+    cfg_path = getattr(args, "config", None) or config_path()
+    if os.path.exists(cfg_path):
+        cfg, err = load_config(cfg_path, create=False)
+    else:
+        # Not created yet: `run` writes the default on its first start, so
+        # a missing file is a clean empty state, not an error.
+        cfg, err = None, None
+    channels = []
+    if cfg is not None:
+        for ch in cfg.get("channels", []):
+            channels.append({
+                "name": ch.get("name"),
+                "kind": ch.get("kind"),
+                "chip": ch.get("chip"),
+                "pwm": ch.get("pwm"),
+                "enabled": bool(ch.get("enabled", True)),
+            })
+    print(json.dumps({
+        "enabled": service_enabled(),
+        "active": service_active(),
+        "configPath": cfg_path,
+        "channels": channels,
+        "error": err,
+    }, sort_keys=True))
+    return EXIT_OK
+
+
+def cmd_enable(_args):
+    if not ensure_privileged_or_refuse("enable"):
+        return EXIT_FAILURE
+    proc = systemctl("enable", "--now", unit_name())
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr.strip() if proc else "") or "systemctl failed"
+        print(json.dumps({"ok": False, "action": "enable", "error": err}))
+        return EXIT_FAILURE
+    print(json.dumps({"ok": True, "action": "enable"}, sort_keys=True))
+    return EXIT_OK
+
+
+def cmd_disable(_args):
+    if not ensure_privileged_or_refuse("disable"):
+        return EXIT_FAILURE
+    proc = systemctl("disable", "--now", unit_name())
+    if proc is None or proc.returncode != 0:
+        err = (proc.stderr.strip() if proc else "") or "systemctl failed"
+        print(json.dumps({"ok": False, "action": "disable", "error": err}))
+        return EXIT_FAILURE
+    print(json.dumps({"ok": True, "action": "disable"}, sort_keys=True))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------- argparse
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="omwatch-fancurve",
+                                description="Staged quiet fan curves for omwatch")
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("status", help="print service and config state as JSON")
+    sp.add_argument("--config", default=None, help="config path override")
+    sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("enable", help="systemctl enable --now the unit")
+    sp.set_defaults(fn=cmd_enable)
+
+    sp = sub.add_parser("disable", help="systemctl disable --now the unit")
+    sp.set_defaults(fn=cmd_disable)
+
+    sp = sub.add_parser("run", help="the daemon loop (used by the unit)")
+    sp.add_argument("--config", default=None, help="config path override")
+    sp.set_defaults(fn=cmd_run)
+    return p
+
+
+def main(argv):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    fn = getattr(args, "fn", None)
+    if fn is None:
+        parser.print_help(sys.stderr)
+        return EXIT_USAGE
+    return fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
