@@ -1,0 +1,36 @@
+# tools/omwatch-fancurve.service — source of truth for the staged quiet
+# fan-curve daemon. Master Control installs it to
+# /etc/systemd/system/omwatch-fancurve.service (daemon-reload, enable
+# --now) alongside the deployed helper at
+# /home/heathen-admin/.local/bin/omwatch-fancurve, the same way
+# omwatch-fanctl and omwatch-rtx-fans are installed. Source repo copy is
+# never loaded by systemd directly.
+#
+# Runs as the desktop user, not root: the RTX 3090 heartbeat then lands in
+# /run/user/1000 exactly like the panel's own overrides, and the root
+# helpers (omwatch-fanctl, omwatch-rtx-fans) self-escalate with `sudo -n`
+# for every write — omwatch-fanctl refuses fake-env roots by design, so
+# unprivileged-with-sudo is its documented production mode.
+[Unit]
+Description=omwatch staged quiet fan curves (hwmon + RTX 3090)
+Documentation=file:///media/heathen-admin/RAID/Development/Codebases/00-GITHUB/omarchy/omwatch/README.md
+After=multi-user.target
+# A crash loop must not fan-flap: the exit path restores Auto before the
+# process leaves, so after 5 failed starts in 10 minutes stay dead with
+# the fans back on driver control.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=heathen-admin
+ExecStart=/home/heathen-admin/.local/bin/omwatch-fancurve run
+# SIGTERM is the clean path: the daemon restores every channel it engaged
+# to driver Auto before exiting. Give it time to do that.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
